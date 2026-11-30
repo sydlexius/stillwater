@@ -712,6 +712,15 @@ bash "$SCRIPT_DIR/test-check-zizmor-suppressions.sh"
 bash "$SCRIPT_DIR/check-zizmor-suppressions.sh"
 
 echo ""
+gate_step "dependabot-merge arm loop (#3651)"
+# Pins the Dependabot sweep's arm-call handling: the classifier functions
+# (extracted from the workflow YAML) and, separately, the real step script run
+# against a fake gh/sleep (clean-status retry, transient budget, loud failure
+# on unknown errors). Hermetic and sub-second.
+bash "$SCRIPT_DIR/test-dependabot-merge-classifiers.sh"
+bash "$SCRIPT_DIR/test-dependabot-merge-loop.sh"
+
+echo ""
 gate_step "RUN_* flag resolution (#2983)"
 # Hermetic, sub-second: asserts this gate still REFUSES an unrecognized RUN_*
 # value rather than folding it into "unset". The regression it guards is

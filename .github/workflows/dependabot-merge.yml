@@ -435,6 +435,47 @@ jobs:
             return 1
           }
 
+          # #3651: two arm-call outcomes that are not failures.
+          #
+          #   clean status   GitHub refuses to ARM auto-merge on a PR it sees as
+          #                  immediately mergeable (or already merged) at arm time.
+          #                  In run 46456669653, #3649 polled BLOCKED at 15:59:55Z,
+          #                  was merged by another route at 15:59:56Z, and the arm
+          #                  call was refused at 15:59:57Z with this message. The
+          #                  retry re-issues the SAME --auto call: gh merges
+          #                  immediately when its own fresh read is CLEAN and arms
+          #                  otherwise, so no merge mode is chosen here.
+          #   merge already  The PR is already merging (run 38779881988, #3515): the
+          #   in progress    goal is met, so it is a success.
+          #
+          # Verbatim from those logs (note the doubled "Pull request"):
+          #   GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)
+          #   GraphQL: Merge already in progress (mergePullRequest)
+          # Line-start anchored like the classifiers above, so server text that merely
+          # embeds the phrase mid-line cannot match. Both are checked AFTER
+          # is_workflow_refusal; an unknown message still fails loudly.
+          is_clean_refusal() {
+            local line
+            while IFS= read -r line; do
+              case "$line" in
+                'GraphQL: Pull request Pull request is in clean status'*|\
+                'GraphQL: Pull request is in clean status'*)
+                  return 0 ;;
+              esac
+            done <<< "$1"
+            return 1
+          }
+
+          is_merge_in_progress() {
+            local line
+            while IFS= read -r line; do
+              case "$line" in
+                'GraphQL: Merge already in progress'*) return 0 ;;
+              esac
+            done <<< "$1"
+            return 1
+          }
+
           # Settled mergeStateStatus into STATE. mergeStateStatus is computed
           # asynchronously and reads UNKNOWN until GitHub finishes; acting on
           # UNKNOWN would misfile a stale PR as current, so poll for a settled
@@ -555,12 +596,33 @@ jobs:
             # merge). So after any retry, mergeability is re-polled before the
             # BEHIND check below; otherwise the PR sits armed and BEHIND with a
             # green job and no update-branch.
+            #
+            # CLEAN STATUS (#3651): when the arm call is refused with "is in
+            # clean status", the SAME --auto call is retried once, at once. gh
+            # re-reads the PR: if it is CLEAN (or already merged) gh merges it
+            # immediately, otherwise it arms. That retry is outside the 3-attempt
+            # transient budget (so a clean refusal on attempt 3 still gets it)
+            # and happens at most once per PR, so a second clean refusal is a
+            # warning, left for a later sweep or a manual merge. No direct-merge mode is
+            # kept: a bare `gh pr merge` refuses BLOCKED/BEHIND client-side.
             ARM_RC=0
             ARM_OUT=""
-            for ARM_TRY in 1 2 3; do
+            ARM_TRY=0
+            CLEAN_RETRIED=0
+            RETRIED=0
+            while [ "$ARM_TRY" -lt 3 ]; do
+              ARM_TRY=$((ARM_TRY + 1))
               ARM_RC=0
               ARM_OUT=$(gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --delete-branch --auto 2>&1) || ARM_RC=$?
               if [ -n "$ARM_OUT" ]; then echo "$ARM_OUT"; fi
+              if [ "$ARM_RC" -ne 0 ] && [ "$CLEAN_RETRIED" -eq 0 ] \
+                 && ! is_workflow_refusal "$ARM_OUT" && is_clean_refusal "$ARM_OUT"; then
+                echo "PR #$PR_NUMBER was refused auto-merge as already clean; retrying the same call once (gh merges it immediately if it is CLEAN)."
+                CLEAN_RETRIED=1
+                RETRIED=1
+                ARM_TRY=$((ARM_TRY - 1))
+                continue
+              fi
               if [ "$ARM_RC" -eq 0 ] || is_workflow_refusal "$ARM_OUT" \
                  || ! is_transient "$ARM_OUT"; then break; fi
               if [ "$ARM_TRY" -lt 3 ]; then
@@ -570,7 +632,9 @@ jobs:
                   break
                 fi
                 RETRY_BUDGET=$(( RETRY_BUDGET - DELAY ))
-                echo "Attempt $ARM_TRY/3 on PR #$PR_NUMBER hit a transient error; retrying in ${DELAY}s..."
+                RETRIED=1
+                if [ "$CLEAN_RETRIED" -eq 1 ]; then RETRY_NOTE=" (after a clean-status retry)"; else RETRY_NOTE=""; fi
+                echo "Arm attempt $ARM_TRY/3$RETRY_NOTE on PR #$PR_NUMBER hit a transient error; retrying in ${DELAY}s..."
                 sleep "$DELAY"
               fi
             done
@@ -589,14 +653,39 @@ jobs:
                 echo "::endgroup::"
                 continue
               fi
+              if is_merge_in_progress "$ARM_OUT"; then
+                echo "::notice::PR #$PR_NUMBER is already being merged; nothing to do."
+                echo "::endgroup::"
+                continue
+              fi
+              if is_clean_refusal "$ARM_OUT"; then
+                echo "::warning::PR #$PR_NUMBER was refused auto-merge as already clean on both the arm call and its retry, so it is mergeable but was not merged by this run. Nothing re-runs this PR until CI completes on its branch again or something other than GITHUB_TOKEN pushes to main; merge it by hand or re-run this workflow if it stays unmerged."
+                echo "::endgroup::"
+                continue
+              fi
               echo "::error::Could not enable auto-merge on PR #$PR_NUMBER; see the gh message printed above for the reason."
               FAILED=1
               echo "::endgroup::"
               continue
             fi
-            echo "Auto-merge armed on PR #$PR_NUMBER."
+            if [ "$CLEAN_RETRIED" -eq 1 ]; then
+              # The retry may have merged the PR outright rather than armed it.
+              PR_STATE=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json state --jq '.state' 2>/dev/null || true)
+              if [ "$PR_STATE" = "MERGED" ]; then
+                echo "::notice::PR #$PR_NUMBER is merged (the retry after a clean-status refusal merged it, or it had already merged)."
+                echo "::endgroup::"
+                continue
+              fi
+              if [ -z "$PR_STATE" ]; then
+                echo "PR #$PR_NUMBER state unreadable after the clean-status retry; treating it as armed."
+              else
+                echo "Auto-merge armed on PR #$PR_NUMBER."
+              fi
+            else
+              echo "Auto-merge armed on PR #$PR_NUMBER."
+            fi
 
-            if [ "$ARM_TRY" -gt 1 ]; then
+            if [ "$RETRIED" -eq 1 ]; then
               poll_state "$PR_NUMBER"
               if [ "$STATE" = "UNKNOWN" ]; then
                 echo "::warning::PR #$PR_NUMBER is armed, but its mergeability did not settle after the retry, so a needed branch update may be skipped. The next sweep re-checks it."
