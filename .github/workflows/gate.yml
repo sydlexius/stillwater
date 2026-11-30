@@ -626,11 +626,9 @@ jobs:
   #
   # Mirrors the `check-zizmor-suppressions.sh` step in pre-push-gate.sh.
   #
-  # NOT currently in the `Protect main` ruleset, so per this file's header it is
-  # advisory: it can go red and the PR still merges, and the local hook is
-  # bypassable. That is a gap for a check whose whole premise is that a security
-  # detector was silently disarmed -- adding "zizmor Suppression Scope" to the
-  # required contexts is a maintainer decision, deliberately not made here.
+  # "zizmor Suppression Scope" IS a required context in the `Protect main`
+  # ruleset, so a red run blocks the merge. That is also why the unrelated
+  # Dependabot-merge tests below live in this job (#3651).
   # ---------------------------------------------------------------------------
   zizmor-suppressions:
     name: zizmor Suppression Scope
@@ -648,6 +646,14 @@ jobs:
       # the bypasses are pinned and re-checked here rather than trusted.
       - name: Guard self-test
         run: bash scripts/test-check-zizmor-suppressions.sh
+
+      # Not zizmor-related: housed in this job only because it is a required
+      # check, so CI enforces these. See scripts/pre-push-gate.sh.
+      - name: Dependabot-merge classifier self-test (#3651)
+        run: bash scripts/test-dependabot-merge-classifiers.sh
+
+      - name: Dependabot-merge arm-loop behavioural test (#3651)
+        run: bash scripts/test-dependabot-merge-loop.sh
 
       - name: Check zizmor suppression scope
         run: |
