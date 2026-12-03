@@ -232,3 +232,5 @@ Global instructions: `.github/copilot-instructions.md` (must stay under 4,000 ch
 
 **PR closing keywords:**
 - PR body includes `Closes #N` for every issue the branch addresses
+
+<!-- prt policy probe; throwaway, never merge -->
