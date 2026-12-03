@@ -81,6 +81,7 @@ specs = ["muted-text-contrast.spec.js"]
 
 # Specs in no rule: every page they load is in the FULL-only cluster above, so
 # only a change to the spec itself or one of its seeds selects them alone.
+# unruled: contrast-artwork-modal-banner-backdrops.spec.js contrast-artwork-modal-primary-logo.spec.js -- the artwork modal on artist detail, a page only in the FULL-only cluster (split from contrast.spec.js, #3665). A seed change (seed-artwork-modal.js) selects FULL, not these two alone: it is imported through the non-seed helper helpers/contrast-artwork-modal.js, which the selector treats as shared
 # unruled: base-path-filter-idiom.spec.js blast-radius.spec.js cheat-sheet.spec.js history-producer.spec.js -- pages only in the FULL-only cluster
 # unruled: compliance-filter-flyout-resync.spec.js dialog-input-focus.spec.js filter-flyout-contrast.spec.js -- pages only in the FULL-only cluster
 # unruled: fix-unavailable-badge.spec.js google-images-link.spec.js mobile-nav.spec.js modal-escape.spec.js -- pages only in the FULL-only cluster

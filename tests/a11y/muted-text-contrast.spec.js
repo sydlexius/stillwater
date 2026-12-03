@@ -80,7 +80,7 @@
 //          library imported, then the discover list opened on /settings)
 //   error_pages.templ
 //     9   404 icon (SVG, not text) .......... REACHED  (an unknown path)
-//   SLICE 3c (components; the artwork-modal card is in contrast.spec.js)
+//   SLICE 3c (components; the artwork-modal card is in contrast-artwork-modal-primary-logo.spec.js)
 //   image_upload.templ
 //     63  "JPEG, PNG, or WebP" hint .......... REACHED  (/artists/<id>/images, generic layout)
 //   image_compare.templ

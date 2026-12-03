@@ -629,33 +629,49 @@ jobs:
           # two ~200s files, contrast.spec.js (8 painted-contrast sweeps) and
           # muted-text-contrast.spec.js, always landed with their
           # count-neighbours (--shard=k/3 put ~8.7 min on one firefox runner).
+          # contrast.spec.js has since been split (#3665) into
+          # contrast-artwork-modal-primary-logo.spec.js,
+          # contrast-artwork-modal-banner-backdrops.spec.js and a small
+          # contrast.spec.js, so muted-text-contrast.spec.js is now the only
+          # large file left.
           # The bins are LPT-packed (longest file first, into the lightest bin)
           # from MEASURED per-file times: the median, over six green full-suite
           # runs (run 47015914106 attempts 1-3 and 47013222620 attempts 1-3), of
           # each file's wall time between list-reporter lines (beforeAll hooks
-          # included). Firefox totals ~949s of tests. At x4 the bins held
-          # ~237s each and the slowest firefox job ended ~325-364s after run
+          # included). Before the contrast split, firefox totalled ~949s of tests;
+          # at x4 the bins held ~237s each and the slowest firefox job ended ~325-364s after run
           # start (on run 47015914106, where builds no longer wait on tests,
           # those were the slowest jobs of the run), past the Go test /
-          # Coverage Floor chain (~300-345s). x5 gives each of the two big
-          # files a runner of its
-          # OWN (contrast ~218s, muted-text-contrast ~201s) and packs the rest
-          # into three ~177s bins. contrast.spec.js alone is now the floor: one
-          # file cannot be split across runners, so a 6th bin buys nothing
-          # until that file is split. Predicted slowest firefox job: ~218s of
-          # tests + ~67s median job overhead (setup, server boot, teardown;
-          # 53-105s measured) from a ~17s job start, i.e. ending ~302s after
+          # Coverage Floor chain (~300-345s). x5 gives muted-text-contrast
+          # (~200s) a runner of its OWN and packs the rest into four bins of
+          # ~188-203s (~952s in all after the split).
+          # The three contrast files are ESTIMATES, not medians: each is the sum
+          # of its tests' median durations from those same logs plus the
+          # one-off cost each file now pays that the old single file paid once:
+          # ~3s of own-server fixture boot (the old file's median minus its
+          # tests' sum) and ~12s on the file's FIRST modal test, which runs
+          # cold (the old file's first modal test took 16-18s against ~2-3s
+          # for its warm twin; likely the cold `go run` of
+          # fixtures/render-image-results). The primary-logo estimate already
+          # contains that cost because it inherited the old first test; the
+          # banner-backdrops estimate adds it (~15s total). Both modal files
+          # pay it, on different shards. Re-derive them from real runs after
+          # the first one. One file cannot be split across runners, so
+          # muted-text-contrast.spec.js is now the firefox floor; a 6th bin buys
+          # nothing until it is split too. Predicted slowest firefox job: ~203s
+          # of tests + ~67s median job overhead (setup, server boot, teardown;
+          # 53-105s measured) from a ~17s job start, i.e. ending ~287s after
           # run start. The per-bin "~NNNs" comments below are PREDICTIONS: each
           # is the sum of the per-file medians, and no run has measured these
-          # bins as a whole. contrast.spec.js is the noisy one (145-246s across
-          # the six runs), so summed per run the bins hold: 1/5 145-246s, 2/5
-          # 152-191s, 3/5 164-208s, 4/5 153-186s, 5/5 148-191s; expect the
-          # slowest firefox runner at up to ~5.5 min (246s + ~67s + ~17s).
+          # bins as a whole. The split tests came from the noisy file (145-246s
+          # for the whole of it across the six runs), so expect jitter on the
+          # bins that hold them.
           # `specs` is a folded `>-` scalar (ONE line; `|` fails the guard and
           # the run step) holding full repo paths, because Playwright's file
           # filters are case-insensitive regex SUBSTRING matches: a bare
           # "contrast.spec.js" also selects filter-flyout-, muted-text- and
-          # reports-contrast.
+          # reports-contrast, and the bare prefix "contrast-artwork-modal"
+          # would select both split files.
           #
           # REBALANCE as specs grow. Every spec file must be in exactly one
           # list per project: scripts/check-a11y-shards.sh (local gate and CI's
@@ -677,139 +693,142 @@ jobs:
             engine: firefox
             shard: 1
             shards: 5
-            # ~218s of firefox test time (predicted: sum of per-file medians)
+            # ~188s of firefox test time (predicted: sum of per-file medians)
             specs: >-
+              tests/a11y/cheat-sheet.spec.js
+              tests/a11y/contrast-artwork-modal-primary-logo.spec.js
               tests/a11y/contrast.spec.js
+              tests/a11y/history-producer.spec.js
+              tests/a11y/mobile-nav.spec.js
+              tests/a11y/modal-escape.spec.js
+              tests/a11y/websearch-unavailable.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 2
             shards: 5
-            # ~177s of firefox test time (predicted: sum of per-file medians)
+            # ~203s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/google-images-link.spec.js
-              tests/a11y/history-producer.spec.js
+              tests/a11y/base-path-filter-idiom.spec.js
+              tests/a11y/compliance-filter-flyout-resync.spec.js
+              tests/a11y/contrast-artwork-modal-banner-backdrops.spec.js
+              tests/a11y/extrafanart-migration.spec.js
               tests/a11y/merge-extrafanart-report.spec.js
-              tests/a11y/platform-backdrop-perceptual.spec.js
-              tests/a11y/registry-repair-run.spec.js
+              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
+              tests/a11y/registry-repair-banner.spec.js
+              tests/a11y/reports-contrast.spec.js
               tests/a11y/rule-platform-prune-option.spec.js
-              tests/a11y/settings-import-dropped-rows.spec.js
-              tests/a11y/settings-sortable-single-load.spec.js
-              tests/a11y/setup-restore-dropped-rows.spec.js
-              tests/a11y/token-pairings.spec.js
+              tests/a11y/users-panel-reveal.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 3
             shards: 5
-            # ~201s of firefox test time (predicted: sum of per-file medians)
+            # ~200s of firefox test time (predicted: sum of per-file medians)
             specs: >-
               tests/a11y/muted-text-contrast.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 4
             shards: 5
-            # ~177s of firefox test time (predicted: sum of per-file medians)
+            # ~188s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/base-path-filter-idiom.spec.js
-              tests/a11y/cheat-sheet.spec.js
-              tests/a11y/extrafanart-migration.spec.js
-              tests/a11y/filter-flyout-contrast.spec.js
-              tests/a11y/filter-flyout-open-scan.spec.js
-              tests/a11y/fix-unavailable-badge.spec.js
-              tests/a11y/modal-escape.spec.js
+              tests/a11y/ai-blocklist-settings.spec.js
+              tests/a11y/dialog-input-focus.spec.js
+              tests/a11y/extrafanart-migration-run.spec.js
               tests/a11y/nfo-mbid.spec.js
-              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
-              tests/a11y/registry-repair-banner.spec.js
-              tests/a11y/registry-repair-locale.spec.js
+              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/registry-repair-run.spec.js
+              tests/a11y/settings-import-dropped-rows.spec.js
+              tests/a11y/setup-restore-dropped-rows.spec.js
+              tests/a11y/token-pairings.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 5
             shards: 5
-            # ~177s of firefox test time (predicted: sum of per-file medians)
+            # ~188s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/ai-blocklist-settings.spec.js
               tests/a11y/backdrop-perceptual.spec.js
               tests/a11y/blast-radius.spec.js
-              tests/a11y/compliance-filter-flyout-resync.spec.js
-              tests/a11y/dialog-input-focus.spec.js
-              tests/a11y/extrafanart-migration-run.spec.js
-              tests/a11y/mobile-nav.spec.js
-              tests/a11y/reports-contrast.spec.js
-              tests/a11y/users-panel-reveal.spec.js
+              tests/a11y/filter-flyout-contrast.spec.js
+              tests/a11y/filter-flyout-open-scan.spec.js
+              tests/a11y/fix-unavailable-badge.spec.js
+              tests/a11y/google-images-link.spec.js
+              tests/a11y/registry-repair-locale.spec.js
+              tests/a11y/settings-sortable-single-load.spec.js
               tests/a11y/websearch-ai-filter.spec.js
-              tests/a11y/websearch-unavailable.spec.js
           # Compatibility leg: a violation here still fails the required
           # check (see a11y-summary below) -- "compatibility" describes how
           # to read the finding, not a pass it gets on the CI verdict.
           # CHROMIUM: 3 entries with explicit LPT lists too, from the same
-          # measured medians: ~621s of tests, ~207s per bin, a predicted ~291s
-          # per job (~207s + ~67s overhead + ~17s start; per-run bin sums:
-          # 1/3 199-225s, 2/3 184-237s, 3/3 201-213s, so up to ~5.4 min, under
-          # the slowest firefox runner). Repacked within x3 when firefox went
-          # to x5: the previous lists, on these medians, held 206/220/195s, and
-          # their 220s bin would have been the slowest a11y job of the run.
-          # It stays at 3 bins: x4 would hold ~155s each (~240s jobs), but
-          # firefox's contrast.spec.js runner (~218s) sets the a11y critical
-          # path, so a 4th chromium runner would cut no wall time. Add it only
-          # if a chromium bin outgrows the slowest firefox bin by more than
-          # ~15s. It ran --shard=k/3 until the first x4 run measured chromium
-          # 2/3 (120 tests: muted-text-contrast.spec.js, ~129s here, plus its
-          # count-neighbours) at 6.3 min, past Build. A count split cannot fix
-          # that without more runners. It is 3 bins, not 2: 2 would hold ~310s
-          # of tests each (~6.6 min).
+          # measured medians (and the same estimated contrast split): ~639s of
+          # tests in bins of ~208/215/215s, a predicted ~299s for the slowest
+          # job (~215s + ~67s overhead + ~17s start). That makes chromium the
+          # slowest a11y leg by ~12s, now that firefox's contrast.spec.js floor
+          # is gone. 3/3 at ~215s is the predicted floor for 3 bins: no single
+          # file move does better (searched). It stays at 3 bins: x4 would
+          # hold ~160s each (~245s jobs), so add a 4th chromium bin only if the
+          # MEASURED chromium bins end more than ~15s after the slowest
+          # firefox one; the first CI run decides, not this estimate. It ran --shard=k/3 until the
+          # first x4 run measured chromium 2/3 (120 tests:
+          # muted-text-contrast.spec.js, ~129s here, plus its count-neighbours)
+          # at 6.3 min, past Build. A count split cannot fix that without more
+          # runners. It is 3 bins, not 2: 2 would hold ~310s of tests each
+          # (~6.6 min).
           # Both projects use lists, never a mix within one project; the
           # checker supports --shard entries too and proves either the same way.
           - project: chromium-a11y
             engine: chromium
             shard: 1
             shards: 3
-            # ~207s of chromium test time (predicted: sum of per-file medians)
-            specs: >-
-              tests/a11y/backdrop-perceptual.spec.js
-              tests/a11y/filter-flyout-contrast.spec.js
-              tests/a11y/google-images-link.spec.js
-              tests/a11y/merge-extrafanart-report.spec.js
-              tests/a11y/muted-text-contrast.spec.js
-              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
-              tests/a11y/registry-repair-banner.spec.js
-              tests/a11y/reports-contrast.spec.js
-              tests/a11y/rule-platform-prune-option.spec.js
-              tests/a11y/setup-restore-dropped-rows.spec.js
-              tests/a11y/users-panel-reveal.spec.js
-          - project: chromium-a11y
-            engine: chromium
-            shard: 2
-            shards: 3
-            # ~207s of chromium test time (predicted: sum of per-file medians)
-            specs: >-
-              tests/a11y/compliance-filter-flyout-resync.spec.js
-              tests/a11y/contrast.spec.js
-              tests/a11y/extrafanart-migration-run.spec.js
-              tests/a11y/extrafanart-migration.spec.js
-              tests/a11y/history-producer.spec.js
-              tests/a11y/modal-escape.spec.js
-              tests/a11y/platform-backdrop-perceptual.spec.js
-              tests/a11y/settings-import-dropped-rows.spec.js
-              tests/a11y/settings-sortable-single-load.spec.js
-              tests/a11y/websearch-ai-filter.spec.js
-              tests/a11y/websearch-unavailable.spec.js
-          - project: chromium-a11y
-            engine: chromium
-            shard: 3
-            shards: 3
-            # ~207s of chromium test time (predicted: sum of per-file medians)
+            # ~208s of chromium test time (predicted: sum of per-file medians)
             specs: >-
               tests/a11y/ai-blocklist-settings.spec.js
               tests/a11y/base-path-filter-idiom.spec.js
               tests/a11y/blast-radius.spec.js
               tests/a11y/cheat-sheet.spec.js
               tests/a11y/dialog-input-focus.spec.js
+              tests/a11y/mobile-nav.spec.js
+              tests/a11y/muted-text-contrast.spec.js
+              tests/a11y/nfo-mbid.spec.js
+              tests/a11y/rule-platform-prune-option.spec.js
+              tests/a11y/token-pairings.spec.js
+          - project: chromium-a11y
+            engine: chromium
+            shard: 2
+            shards: 3
+            # ~215s of chromium test time (predicted: sum of per-file medians)
+            specs: >-
+              tests/a11y/backdrop-perceptual.spec.js
+              tests/a11y/contrast-artwork-modal-primary-logo.spec.js
+              tests/a11y/filter-flyout-contrast.spec.js
               tests/a11y/filter-flyout-open-scan.spec.js
               tests/a11y/fix-unavailable-badge.spec.js
-              tests/a11y/mobile-nav.spec.js
-              tests/a11y/nfo-mbid.spec.js
+              tests/a11y/google-images-link.spec.js
+              tests/a11y/history-producer.spec.js
+              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
               tests/a11y/registry-repair-locale.spec.js
+              tests/a11y/reports-contrast.spec.js
+              tests/a11y/setup-restore-dropped-rows.spec.js
+              tests/a11y/users-panel-reveal.spec.js
+              tests/a11y/websearch-ai-filter.spec.js
+          - project: chromium-a11y
+            engine: chromium
+            shard: 3
+            shards: 3
+            # ~215s of chromium test time (predicted: sum of per-file medians)
+            specs: >-
+              tests/a11y/compliance-filter-flyout-resync.spec.js
+              tests/a11y/contrast-artwork-modal-banner-backdrops.spec.js
+              tests/a11y/contrast.spec.js
+              tests/a11y/extrafanart-migration-run.spec.js
+              tests/a11y/extrafanart-migration.spec.js
+              tests/a11y/merge-extrafanart-report.spec.js
+              tests/a11y/modal-escape.spec.js
+              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/registry-repair-banner.spec.js
               tests/a11y/registry-repair-run.spec.js
-              tests/a11y/token-pairings.spec.js
+              tests/a11y/settings-import-dropped-rows.spec.js
+              tests/a11y/settings-sortable-single-load.spec.js
+              tests/a11y/websearch-unavailable.spec.js
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
