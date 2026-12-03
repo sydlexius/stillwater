@@ -787,10 +787,25 @@ jobs:
           A11Y_SHARDS_LIST: require
         run: bash scripts/test-check-a11y-shards.sh
 
+      # Go toolchain for the Go shard guard below and the harness boot-site
+      # guard after it: setup-go (go.mod's toolchain, not the runner's
+      # incidental one) then the bounded module download, so a transient fetch
+      # failure retries instead of failing this required job.
+      # SHA verified against live tag via:
+      #   gh api repos/actions/setup-go/git/ref/tags/v7.0.0 --jq '.object.sha'
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download Go modules (bounded retry)
+        run: bash scripts/go-mod-download-retry.sh
+
       # Go test shard partition (#3664): api/rule/maintenance tests are packed
       # into buckets by scripts/go-shard-pack.py; this proves none is dropped or
-      # duplicated and the matrix bucket count matches. setup-go above is why
-      # the required `go test -list` cross-check (the default) can run.
+      # duplicated and the matrix bucket count matches. It runs after setup-go and
+      # the bounded module download above, which is why the required
+      # `go test -list` cross-check (the default) uses go.mod's toolchain.
       - name: Check Go test shards run every test exactly once
         run: bash scripts/check-go-shards.sh
 
@@ -846,16 +861,6 @@ jobs:
       # the Makefile, and none of those edits trigger the cmd test shard in
       # ci.yml or the changed-packages local test step, so it runs here, in
       # the always-running required job.
-      # SHA verified against live tag via:
-      #   gh api repos/actions/setup-go/git/ref/tags/v7.0.0 --jq '.object.sha'
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Download Go modules (bounded retry)
-        run: bash scripts/go-mod-download-retry.sh
-
       - name: Harness servers skip the AI blocklist download
         run: go test -count=1 -run 'TestHarnessServersSkipAIBlocklist|TestFindHarnessBootSites|TestHarnessFilesScanDepthAndExtensions' ./cmd/stillwater/
 

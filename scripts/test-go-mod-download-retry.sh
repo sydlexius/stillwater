@@ -178,7 +178,7 @@ JOBS = {
     ("ci.yml", "coverage-floor"): None,
     ("gate.yml", "generated-files"): None,
     ("gate.yml", "provider-failure-smoke"): "Run provider failure smoke test",
-    ("gate.yml", "gate-invariant"): None,
+    ("gate.yml", "gate-invariant"): "Check Go test shards run every test exactly once",
     ("bruno-ci.yml", "bruno"): None,
     ("codeql.yml", "analyze"): None,
 }

@@ -103,4 +103,31 @@ dur_fail "malformed durations JSON" '{"packages": ' "cannot load durations"
 dur_fail "NaN duration" '{"packages":{"api":{"default_s":NaN,"tests":{}}}}' "finite number"
 dur_fail "negative duration" '{"packages":{"api":{"default_s":1,"tests":{"TestX":-3}}}}' "finite number"
 dur_fail "non-numeric duration" '{"packages":{"api":{"default_s":1,"tests":{"TestX":"slow"}}}}' "finite number"
+# Durations refresh must fail closed (#3664): no samples, or samples for only
+# some partitioned bases, exits non-zero and leaves the output file untouched;
+# full samples succeed. Synthetic logs, output redirected via GO_DURATIONS_OUT.
+REFRESH="$ROOT/scripts/refresh-go-test-durations.py"
+log_line() {  # base, test, secs
+  printf 'Test Shard (%s-1)\tRun tests\t2026-01-01T00:00:00Z --- PASS: %s (%ss)\n' "$1" "$2" "$3"
+}
+refresh_fail() {  # name, log-file
+  local before out rc=0
+  printf '{"sentinel": true}\n' > "$tmp/out.json"; before=$(cat "$tmp/out.json")
+  out=$(GO_DURATIONS_OUT="$tmp/out.json" python3 -I "$REFRESH" --from-logs "$2" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || { echo "FAIL: refresh with $1 exited 0"; echo "$out"; exit 1; }
+  [ "$(cat "$tmp/out.json")" = "$before" ] || { echo "FAIL: refresh with $1 modified the output file"; exit 1; }
+  [ ! -e "$tmp/out.json.tmp" ] || { echo "FAIL: refresh with $1 left a temp file"; exit 1; }
+  printf '%s' "$out" | grep -qF "no samples for partitioned base" || { echo "FAIL: refresh with $1 gave no diagnostic"; echo "$out"; exit 1; }
+  echo "ok: refresh with $1 refused, file untouched"
+}
+: > "$tmp/empty.log"; refresh_fail "no samples" "$tmp/empty.log"
+log_line api TestA 1.5 > "$tmp/one.log"; refresh_fail "samples for one base only" "$tmp/one.log"
+{ log_line api TestA 1.5; log_line rule TestB 2.5; log_line maintenance TestC 3.5; } > "$tmp/full.log"
+printf '{"sentinel": true}\n' > "$tmp/out.json"
+GO_DURATIONS_OUT="$tmp/out.json" python3 -I "$REFRESH" --from-logs "$tmp/full.log" >/dev/null \
+  || { echo "FAIL: refresh with samples for every base failed"; exit 1; }
+python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["packages"]; assert sorted(d)==["api","maintenance","rule"], d' "$tmp/out.json" \
+  || { echo "FAIL: refresh output lacks a base"; exit 1; }
+[ ! -e "$tmp/out.json.tmp" ] || { echo "FAIL: refresh left a temp file"; exit 1; }
+echo "ok: refresh with samples for every base succeeds"
 echo "ALL OK"
