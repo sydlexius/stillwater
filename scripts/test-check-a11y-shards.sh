@@ -168,7 +168,6 @@ w("ord-start-above-tailwind", move(START, "name: Build Tailwind CSS"))
 w("ord-wait-after-server", move(WAIT, "name: Wait for server ready"))
 w("ord-save-before-wait", move(SAVE, WAIT))
 w("ord-node-above-start", move("uses: actions/setup-node@", START))
-w("ord-templ-below-start", move("name: Generate templ", "uses: actions/setup-node@"))
 # Each BG_ORDER pair must be the deciding rule of at least one case (deleting the
 # pair from the checker must fail this harness), so these move a step across
 # exactly one pair and nowhere the between-start-and-wait scan would also see it.
@@ -176,7 +175,7 @@ TWS = "name: Build Tailwind CSS"
 w("ord-tailwind-after-wait", move(TWS, SAVE))
 w("ord-tailwind-after-server", move(TWS, "name: Wait for server ready"))
 w("ord-restore-above-setup-go", move("name: Restore the a11y binary's Go cache", "uses: actions/setup-go@"))
-w("ord-templ-above-restore", move("name: Generate templ", "name: Restore the a11y binary's Go cache"))
+w("ord-tailwind-above-restore", move(TWS, "name: Restore the a11y binary's Go cache"))
 w("ord-wait-above-start", move(WAIT, START))
 head, bl, tail = blocks()
 i = find(bl, START)
@@ -267,16 +266,14 @@ expect FAIL "order: save moved before wait" "$T/ord-save-before-wait.yml" "$CFG"
   "$ORD step $WT (#" "must come before step \"Save the a11y binary's Go cache\""
 expect FAIL "order: setup-node moved above start" "$T/ord-node-above-start.yml" "$CFG" "$NOPW" \
   "$ORD step $ST (#" "must come before step 'uses: actions/setup-node'"
-expect FAIL "order: templ moved below start" "$T/ord-templ-below-start.yml" "$CFG" "$NOPW" \
-  "$ORD step 'Generate templ' (#" "must come before step $TW"
 TWRE="re:$ORD step 'Build Tailwind CSS' \\(#[0-9]+\\) must come before step 'Start the binary build \\(background\\)' \\(#[0-9]+\\)"
 expect FAIL "order: Tailwind moved after the wait (go build embeds the stale committed CSS)" \
   "$T/ord-tailwind-after-wait.yml" "$CFG" "$NOPW" "$TWRE"
 expect FAIL "order: Tailwind moved after Start Stillwater" "$T/ord-tailwind-after-server.yml" "$CFG" "$NOPW" "$TWRE"
 expect FAIL "order: Go cache restore moved above setup-go" "$T/ord-restore-above-setup-go.yml" "$CFG" "$NOPW" \
   "$ORD step 'uses: actions/setup-go' (#" "must come before step \"Restore the a11y binary's Go cache\""
-expect FAIL "order: templ moved above the Go cache restore" "$T/ord-templ-above-restore.yml" "$CFG" "$NOPW" \
-  "$ORD step \"Restore the a11y binary's Go cache\" (#" "must come before step 'Generate templ'"
+expect FAIL "order: Tailwind moved above the Go cache restore" "$T/ord-tailwind-above-restore.yml" "$CFG" "$NOPW" \
+  "$ORD step \"Restore the a11y binary's Go cache\" (#" "must come before step $TW"
 expect FAIL "order: wait moved above start" "$T/ord-wait-above-start.yml" "$CFG" "$NOPW" \
   "$ORD step $ST (#" "must come before step $WT"
 expect FAIL "order: start step removed" "$T/ord-start-removed.yml" "$CFG" "$NOPW" \

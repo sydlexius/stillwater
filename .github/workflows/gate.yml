@@ -815,6 +815,9 @@ jobs:
       - name: a11y background binary build self-test
         run: bash scripts/test-a11y-bg-build.sh
 
+      - name: a11y apt seeding self-test
+        run: bash scripts/test-a11y-apt-seed.sh
+
       - name: a11y scope (SPEC/PROJECT) self-test
         run: bash scripts/test-a11y-scope.sh
 

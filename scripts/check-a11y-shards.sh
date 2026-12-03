@@ -30,12 +30,14 @@
 # A project uses one mechanism for all of its entries, never a mix.
 #
 # Step order of the background binary build (scripts/a11y-bg-build.sh). The
-# build embeds web/static/ and compiles the templ output, both COMMITTED, so a
-# build started too early passes on stale CSS with no failure anywhere. By step
-# name (setup-go and setup-node by their `uses` action), each exactly once:
-# setup-go < "Restore the a11y binary's Go cache" < "Generate templ" < "Build
-# Tailwind CSS" < "Start the binary build (background)" < setup-node; the start
-# < "Wait for the binary build" < "Start Stillwater (ephemeral)"; the wait <
+# build embeds web/static/ (Tailwind's output, committed) and compiles the
+# COMMITTED templ output, so a build started before Tailwind finished passes on
+# stale CSS with no failure anywhere. There is no "Generate templ" step (#3666):
+# the Lint job's drift check fails a stale *_templ.go. By step name (setup-go
+# and setup-node by their `uses` action), each exactly once:
+# setup-go < "Restore the a11y binary's Go cache" < "Build Tailwind CSS" <
+# "Start the binary build (background)" < setup-node; the start <
+# "Wait for the binary build" < "Start Stillwater (ephemeral)"; the wait <
 # "Save the a11y binary's Go cache". A missing or duplicated step fails. No step
 # strictly between the start and the wait may mention web/static/, templ,
 # tailwind, go generate, or a *.go / *.templ name in its `run` or `uses` (a
@@ -218,17 +220,17 @@ if set(job["strategy"]["matrix"]) != {"include"}:
 
 # ---- the background build's step order (see the header) -------------------
 # web/static/css/styles.css and every *_templ.go are COMMITTED, and nothing else
-# in CI checks styles.css is fresh. So a `go build` started before templ or
-# Tailwind finished (or a generator run while it compiles) still succeeds: it
+# in CI checks styles.css is fresh (Lint checks *_templ.go, hence no templ step
+# here). So a `go build` started before Tailwind finished (or a generator run while it compiles) still succeeds: it
 # embeds the stale committed CSS and the contrast specs test the wrong sheet,
 # silently. The order is asserted here instead. A step is identified by its
 # `name`; the two unnamed setup actions by their `uses` (the action, before @).
 SETUP_GO, SETUP_NODE = "uses: actions/setup-go", "uses: actions/setup-node"
-GO_RESTORE, TEMPL, TAILWIND = "Restore the a11y binary's Go cache", "Generate templ", "Build Tailwind CSS"
+GO_RESTORE, TAILWIND = "Restore the a11y binary's Go cache", "Build Tailwind CSS"
 BG_START, BG_WAIT = "Start the binary build (background)", "Wait for the binary build"
 GO_SAVE, SERVER = "Save the a11y binary's Go cache", "Start Stillwater (ephemeral)"
 # Each consecutive pair must be in this order (strictly; each step exactly once).
-BG_ORDER = [(SETUP_GO, GO_RESTORE), (GO_RESTORE, TEMPL), (TEMPL, TAILWIND), (TAILWIND, BG_START),
+BG_ORDER = [(SETUP_GO, GO_RESTORE), (GO_RESTORE, TAILWIND), (TAILWIND, BG_START),
             (BG_START, SETUP_NODE), (BG_START, BG_WAIT), (BG_WAIT, SERVER), (BG_WAIT, GO_SAVE)]
 def step_id(x):
     if x.get("name") is not None:
