@@ -198,8 +198,8 @@ PYEOF
 
 NOPW="$T/no-playwright"
 echo "-- structural (layer 1; playwright hidden)"
-expect OK "real ci.yml" "$CI" "$CFG" "$NOPW" "firefox-a11y x4 (specs)" "chromium-a11y x3 (specs)"
-expect OK "a project on --shard entries" "$T/shardbase.yml" "$CFG" "$NOPW" "firefox-a11y x4 (specs)" "chromium-a11y x3 (shard)"
+expect OK "real ci.yml" "$CI" "$CFG" "$NOPW" "firefox-a11y x5 (specs)" "chromium-a11y x3 (specs)"
+expect OK "a project on --shard entries" "$T/shardbase.yml" "$CFG" "$NOPW" "firefox-a11y x5 (specs)" "chromium-a11y x3 (shard)"
 expect FAIL "rejects missing" "$T/missing.yml" "$CFG" "$NOPW" "chromium-a11y: shard=[1, 3] shards=[3]"
 expect FAIL "rejects dup" "$T/dup.yml" "$CFG" "$NOPW" "chromium-a11y: shard=[1, 1, 3]"
 expect FAIL "rejects mismatch" "$T/mismatch.yml" "$CFG" "$NOPW" "shards=[3, 4]"
@@ -312,7 +312,7 @@ chk = chk.replace(a, "RUN = %r\n" % new)
 ci = ci.replace(b, "          %s\n" % new)
 if os.environ["DROP"]:
     ci, n = re.subn(r"            specs: >-\n(              .*\n)+", "", ci)
-    assert n == 7, n
+    assert n == 8, n
 open(sys.argv[3], "w").write(chk); open(sys.argv[4], "w").write(ci)
 PYEOF
 }
@@ -329,7 +329,7 @@ CHECKER="$T/re-subshell/scripts/check-a11y-shards.sh" expect FAIL "rejects a coh
 # The CI side of the same value: the run step's own command must refuse it too,
 # never run a partial selection.
 lit=$(python3 -c 'import sys,yaml; inc=yaml.safe_load(open(sys.argv[1]))["jobs"]["a11y-test"]["strategy"]["matrix"]["include"]; sys.stdout.write([e for e in inc if e["project"]=="firefox-a11y" and e["shard"]==2][0]["specs"])' "$T/literal.yml")
-s=0; SPECS="$lit" SW_A11Y_SHARD=2/4 bash "$D/a11y-shard-exec.sh" true 2>/dev/null || s=$?
+s=0; SPECS="$lit" SW_A11Y_SHARD=2/5 bash "$D/a11y-shard-exec.sh" true 2>/dev/null || s=$?
 n=$(printf '%s\n' "$lit" | wc -l | tr -d ' ')
 if [ "$s" -eq 1 ] && [ "$n" -gt 1 ]; then echo "PASS: run step refuses the $n-line \`|\` value (exit 1, nothing run)"
 else echo "FAIL: run step on the \`|\` value: exit $s, lines $n"; rc=1; fi
@@ -379,9 +379,9 @@ cp -R "$REPO/tests/a11y" "$C/tests/a11y"
 for l in node_modules internal web; do ln -s "$REPO/$l" "$C/$l"; done
 CC="$C/playwright.config.js"
 LIST_MODE=require expect OK "real ci.yml: --list union equals the full list" "$CI" "$CC" "$PW" \
-  "firefox-a11y x4 (specs) --list" "chromium-a11y x3 (specs) --list" "no overlap"
+  "firefox-a11y x5 (specs) --list" "chromium-a11y x3 (specs) --list" "no overlap"
 LIST_MODE=require expect OK "--list: a project on --shard entries" "$T/shardbase.yml" "$CC" "$PW" \
-  "firefox-a11y x4 (specs) --list" "chromium-a11y x3 (shard) --list" "no overlap"
+  "firefox-a11y x5 (specs) --list" "chromium-a11y x3 (shard) --list" "no overlap"
 # A NEW spec that no list names: both layers must report it.
 cat > "$C/tests/a11y/zz-shard-guard-dummy.spec.js" <<'JS'
 import { test } from 'playwright/test';

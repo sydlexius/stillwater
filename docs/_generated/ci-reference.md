@@ -19,6 +19,7 @@ flowchart TD
     coverage_upload["Upload Coverage"]
     css_lint["CSS Lint"]
     docker["Docker Build"]
+    docker_publish["Docker Publish"]
     go_cache_primer["Go Cache Primer"]
     js_test["JS Unit Tests"]
     lint["Lint Check"]
@@ -33,8 +34,6 @@ flowchart TD
     changes --> build
     build_matrix --> build
     changes --> build_matrix
-    lint --> build_matrix
-    coverage_floor --> build_matrix
     changes --> coverage_floor
     test --> coverage_floor
     changes --> coverage_floor_summary
@@ -44,9 +43,10 @@ flowchart TD
     test --> coverage_upload
     changes --> css_lint
     changes --> docker
-    lint --> docker
-    test --> docker
-    coverage_floor --> docker
+    changes --> docker_publish
+    lint_summary --> docker_publish
+    test_summary --> docker_publish
+    coverage_floor_summary --> docker_publish
     changes --> go_cache_primer
     changes --> js_test
     changes --> lint

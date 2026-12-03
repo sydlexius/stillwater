@@ -568,7 +568,7 @@ jobs:
   # Worker job: does the real a11y work, gated on the `a11y` path filter OR
   # harness_touched (see its `if:`).
   # Sharded by Playwright project (#3183) and then into per-runner slices
-  # (#3442): firefox-a11y runs as 4 shards and chromium-a11y as 3, each an
+  # (#3442): firefox-a11y runs as 5 shards and chromium-a11y as 3, each an
   # explicit, time-balanced spec-file list (see the matrix comments), every shard on
   # its OWN runner with its OWN ephemeral server, so no two shards (of one
   # engine or of both) ever touch one another's server-side state (the
@@ -580,7 +580,7 @@ jobs:
   # rather than a permanently-skipped required context, and fans in every shard.
   a11y-test:
     # Per-shard display names render as "A11y Smoke Tests Check
-    # (firefox-a11y 1/4)" ... "(chromium-a11y 3/3)". None of them is a required
+    # (firefox-a11y 1/5)" ... "(chromium-a11y 3/3)". None of them is a required
     # check: the bare name is owned by a11y-summary below, so the required
     # check stays satisfied without a branch-protection update.
     name: A11y Smoke Tests Check (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})
@@ -617,29 +617,34 @@ jobs:
           # `shards` must equal the number of entries for that project: a
           # missing entry silently drops that slice of specs.
           #
-          # FIREFOX: 4 entries with EXPLICIT, time-balanced spec lists, not
+          # FIREFOX: 5 entries with EXPLICIT, time-balanced spec lists, not
           # --shard. Playwright splits --shard by TEST COUNT over whole files
           # (fullyParallel is off on purpose, see playwright.config.js), so the
-          # two ~205s files, contrast.spec.js (8 painted-contrast sweeps) and
+          # two ~200s files, contrast.spec.js (8 painted-contrast sweeps) and
           # muted-text-contrast.spec.js, always landed with their
           # count-neighbours (--shard=k/3 put ~8.7 min on one firefox runner).
           # The bins are LPT-packed (longest file first, into the lightest bin)
-          # from MEASURED per-file times: the median, over the x4 runs
-          # 44972681336 (PR #3632) and 44973860058 (main), of each file's wall
-          # time between list-reporter lines (beforeAll hooks included). Firefox
-          # totals ~932s of tests, so 4 bins hold ~233s each: a predicted ~336s
-          # per job with the ~94s median setup (75-121s) and ~8s Playwright
-          # start, i.e. about when Build finishes (~350s from run start; shards
-          # start at ~16s). The first x4 lists, packed from older projections,
-          # measured 5.6/7.0/5.9/5.0 min because muted-text-contrast had grown to
-          # ~205s (projected 146s). The two big files now each anchor a bin
-          # with only small files beside them; a 5th bin would leave each alone
-          # (~309s jobs) for one more runner. The per-bin "~NNNs" comments below
-          # are PREDICTIONS: each is the sum of the per-file medians, and no run
-          # has measured these bins as a whole. The two runs disagree: summed
-          # per run, the bins hold 212-255s (run 44972681336: 255/229/249/245s;
-          # 44973860058: 212/237/217/220s), so expect the slowest firefox
-          # runner at up to ~6.2 min (255s + ~106s setup + ~8s), not ~5.6.
+          # from MEASURED per-file times: the median, over six green full-suite
+          # runs (run 47015914106 attempts 1-3 and 47013222620 attempts 1-3), of
+          # each file's wall time between list-reporter lines (beforeAll hooks
+          # included). Firefox totals ~949s of tests. At x4 the bins held
+          # ~237s each and the slowest firefox job ended ~325-364s after run
+          # start (on run 47015914106, where builds no longer wait on tests,
+          # those were the slowest jobs of the run), past the Go test /
+          # Coverage Floor chain (~300-345s). x5 gives each of the two big
+          # files a runner of its
+          # OWN (contrast ~218s, muted-text-contrast ~201s) and packs the rest
+          # into three ~177s bins. contrast.spec.js alone is now the floor: one
+          # file cannot be split across runners, so a 6th bin buys nothing
+          # until that file is split. Predicted slowest firefox job: ~218s of
+          # tests + ~67s median job overhead (setup, server boot, teardown;
+          # 53-105s measured) from a ~17s job start, i.e. ending ~302s after
+          # run start. The per-bin "~NNNs" comments below are PREDICTIONS: each
+          # is the sum of the per-file medians, and no run has measured these
+          # bins as a whole. contrast.spec.js is the noisy one (145-246s across
+          # the six runs), so summed per run the bins hold: 1/5 145-246s, 2/5
+          # 152-191s, 3/5 164-208s, 4/5 153-186s, 5/5 148-191s; expect the
+          # slowest firefox runner at up to ~5.5 min (246s + ~67s + ~17s).
           # `specs` is a folded `>-` scalar (ONE line; `|` fails the guard and
           # the run step) holding full repo paths, because Playwright's file
           # filters are case-insensitive regex SUBSTRING matches: a bare
@@ -665,126 +670,139 @@ jobs:
           - project: firefox-a11y
             engine: firefox
             shard: 1
-            shards: 4
-            # ~234s of firefox test time (predicted: sum of per-file medians)
+            shards: 5
+            # ~218s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/backdrop-perceptual.spec.js
-              tests/a11y/base-path-filter-idiom.spec.js
               tests/a11y/contrast.spec.js
-              tests/a11y/google-images-link.spec.js
-              tests/a11y/setup-restore-dropped-rows.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 2
-            shards: 4
-            # ~233s of firefox test time (predicted: sum of per-file medians)
+            shards: 5
+            # ~177s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/extrafanart-migration.spec.js
-              tests/a11y/filter-flyout-contrast.spec.js
-              tests/a11y/mobile-nav.spec.js
-              tests/a11y/muted-text-contrast.spec.js
-              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
+              tests/a11y/google-images-link.spec.js
+              tests/a11y/history-producer.spec.js
+              tests/a11y/merge-extrafanart-report.spec.js
+              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/registry-repair-run.spec.js
+              tests/a11y/rule-platform-prune-option.spec.js
+              tests/a11y/settings-import-dropped-rows.spec.js
+              tests/a11y/settings-sortable-single-load.spec.js
+              tests/a11y/setup-restore-dropped-rows.spec.js
               tests/a11y/token-pairings.spec.js
-              tests/a11y/users-panel-reveal.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 3
-            shards: 4
-            # ~233s of firefox test time (predicted: sum of per-file medians)
+            shards: 5
+            # ~201s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/ai-blocklist-settings.spec.js
-              tests/a11y/cheat-sheet.spec.js
-              tests/a11y/compliance-filter-flyout-resync.spec.js
-              tests/a11y/dialog-input-focus.spec.js
-              tests/a11y/fix-unavailable-badge.spec.js
-              tests/a11y/history-producer.spec.js
-              tests/a11y/merge-extrafanart-report.spec.js
-              tests/a11y/registry-repair-run.spec.js
-              tests/a11y/rule-platform-prune-option.spec.js
-              tests/a11y/websearch-ai-filter.spec.js
+              tests/a11y/muted-text-contrast.spec.js
           - project: firefox-a11y
             engine: firefox
             shard: 4
-            shards: 4
-            # ~233s of firefox test time (predicted: sum of per-file medians)
+            shards: 5
+            # ~177s of firefox test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/blast-radius.spec.js
-              tests/a11y/extrafanart-migration-run.spec.js
+              tests/a11y/base-path-filter-idiom.spec.js
+              tests/a11y/cheat-sheet.spec.js
+              tests/a11y/extrafanart-migration.spec.js
+              tests/a11y/filter-flyout-contrast.spec.js
               tests/a11y/filter-flyout-open-scan.spec.js
+              tests/a11y/fix-unavailable-badge.spec.js
               tests/a11y/modal-escape.spec.js
               tests/a11y/nfo-mbid.spec.js
-              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
               tests/a11y/registry-repair-banner.spec.js
               tests/a11y/registry-repair-locale.spec.js
+          - project: firefox-a11y
+            engine: firefox
+            shard: 5
+            shards: 5
+            # ~177s of firefox test time (predicted: sum of per-file medians)
+            specs: >-
+              tests/a11y/ai-blocklist-settings.spec.js
+              tests/a11y/backdrop-perceptual.spec.js
+              tests/a11y/blast-radius.spec.js
+              tests/a11y/compliance-filter-flyout-resync.spec.js
+              tests/a11y/dialog-input-focus.spec.js
+              tests/a11y/extrafanart-migration-run.spec.js
+              tests/a11y/mobile-nav.spec.js
               tests/a11y/reports-contrast.spec.js
-              tests/a11y/settings-import-dropped-rows.spec.js
-              tests/a11y/settings-sortable-single-load.spec.js
+              tests/a11y/users-panel-reveal.spec.js
+              tests/a11y/websearch-ai-filter.spec.js
               tests/a11y/websearch-unavailable.spec.js
           # Compatibility leg: a violation here still fails the required
           # check (see a11y-summary below) -- "compatibility" describes how
           # to read the finding, not a pass it gets on the CI verdict.
           # CHROMIUM: 3 entries with explicit LPT lists too, from the same
-          # measured medians: ~614s of tests, ~205s per bin, a predicted ~307s
-          # per job (per-run bin sums 185-225s: run 44972681336 225/224/202s,
-          # 44973860058 185/185/208s, so up to ~5.7 min). It ran --shard=k/3 until the first x4 run measured chromium
+          # measured medians: ~621s of tests, ~207s per bin, a predicted ~291s
+          # per job (~207s + ~67s overhead + ~17s start; per-run bin sums:
+          # 1/3 199-225s, 2/3 184-237s, 3/3 201-213s, so up to ~5.4 min, under
+          # the slowest firefox runner). Repacked within x3 when firefox went
+          # to x5: the previous lists, on these medians, held 206/220/195s, and
+          # their 220s bin would have been the slowest a11y job of the run.
+          # It stays at 3 bins: x4 would hold ~155s each (~240s jobs), but
+          # firefox's contrast.spec.js runner (~218s) sets the a11y critical
+          # path, so a 4th chromium runner would cut no wall time. Add it only
+          # if a chromium bin outgrows the slowest firefox bin by more than
+          # ~15s. It ran --shard=k/3 until the first x4 run measured chromium
           # 2/3 (120 tests: muted-text-contrast.spec.js, ~129s here, plus its
           # count-neighbours) at 6.3 min, past Build. A count split cannot fix
-          # that without more runners: --shard=k/4, simulated on the same
-          # medians, still puts ~236s of tests on one runner (~5.7 min). It is
-          # 3 bins, not 2: 2 would hold ~307s of tests each (~6.8 min).
+          # that without more runners. It is 3 bins, not 2: 2 would hold ~310s
+          # of tests each (~6.6 min).
           # Both projects use lists, never a mix within one project; the
           # checker supports --shard entries too and proves either the same way.
           - project: chromium-a11y
             engine: chromium
             shard: 1
             shards: 3
-            # ~205s of chromium test time (predicted: sum of per-file medians)
+            # ~207s of chromium test time (predicted: sum of per-file medians)
             specs: >-
-              tests/a11y/ai-blocklist-settings.spec.js
               tests/a11y/backdrop-perceptual.spec.js
-              tests/a11y/base-path-filter-idiom.spec.js
-              tests/a11y/blast-radius.spec.js
-              tests/a11y/dialog-input-focus.spec.js
-              tests/a11y/history-producer.spec.js
+              tests/a11y/filter-flyout-contrast.spec.js
+              tests/a11y/google-images-link.spec.js
+              tests/a11y/merge-extrafanart-report.spec.js
               tests/a11y/muted-text-contrast.spec.js
-              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
+              tests/a11y/registry-repair-banner.spec.js
+              tests/a11y/reports-contrast.spec.js
               tests/a11y/rule-platform-prune-option.spec.js
               tests/a11y/setup-restore-dropped-rows.spec.js
+              tests/a11y/users-panel-reveal.spec.js
           - project: chromium-a11y
             engine: chromium
             shard: 2
             shards: 3
-            # ~205s of chromium test time (predicted: sum of per-file medians)
+            # ~207s of chromium test time (predicted: sum of per-file medians)
             specs: >-
+              tests/a11y/compliance-filter-flyout-resync.spec.js
               tests/a11y/contrast.spec.js
               tests/a11y/extrafanart-migration-run.spec.js
               tests/a11y/extrafanart-migration.spec.js
-              tests/a11y/filter-flyout-contrast.spec.js
-              tests/a11y/filter-flyout-open-scan.spec.js
-              tests/a11y/registry-repair-banner.spec.js
-              tests/a11y/reports-contrast.spec.js
+              tests/a11y/history-producer.spec.js
+              tests/a11y/modal-escape.spec.js
+              tests/a11y/platform-backdrop-perceptual.spec.js
+              tests/a11y/settings-import-dropped-rows.spec.js
               tests/a11y/settings-sortable-single-load.spec.js
-              tests/a11y/users-panel-reveal.spec.js
               tests/a11y/websearch-ai-filter.spec.js
               tests/a11y/websearch-unavailable.spec.js
           - project: chromium-a11y
             engine: chromium
             shard: 3
             shards: 3
-            # ~205s of chromium test time (predicted: sum of per-file medians)
+            # ~207s of chromium test time (predicted: sum of per-file medians)
             specs: >-
+              tests/a11y/ai-blocklist-settings.spec.js
+              tests/a11y/base-path-filter-idiom.spec.js
+              tests/a11y/blast-radius.spec.js
               tests/a11y/cheat-sheet.spec.js
-              tests/a11y/compliance-filter-flyout-resync.spec.js
+              tests/a11y/dialog-input-focus.spec.js
+              tests/a11y/filter-flyout-open-scan.spec.js
               tests/a11y/fix-unavailable-badge.spec.js
-              tests/a11y/google-images-link.spec.js
-              tests/a11y/merge-extrafanart-report.spec.js
               tests/a11y/mobile-nav.spec.js
-              tests/a11y/modal-escape.spec.js
               tests/a11y/nfo-mbid.spec.js
-              tests/a11y/platform-backdrop-fixture-hygiene.spec.js
               tests/a11y/registry-repair-locale.spec.js
               tests/a11y/registry-repair-run.spec.js
-              tests/a11y/settings-import-dropped-rows.spec.js
               tests/a11y/token-pairings.spec.js
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -922,39 +940,43 @@ jobs:
       - name: Install Playwright browser binary (${{ matrix.engine }})
         run: npx playwright install ${{ matrix.engine }}
 
-      # apt .deb cache key: distro release (os-release) + image build
-      # (ImageVersion), so it self-invalidates when ubuntu-latest moves to
-      # Ubuntu 26 (2026-10-19). `pk` hashes the RESOLVED versions of the
-      # packages Playwright would install, so a package version bump changes the
-      # exact key (an exact hit is never re-saved, so without it a bump would be
-      # re-downloaded every run until the image changes). The index refresh here
-      # is tolerant (warns, never fails): the deps step repeats it strictly after the
-      # Chrome source is disabled (#3219). The restore-key prefix (engine+os)
-      # stays, so older entries still seed SHA-verified .debs.
-      # Run 37672148659 hung here for the 20-minute job limit with no output: the
-      # refresh was unbounded and its output discarded. It now has a bound with
-      # timeout as the DIRECT parent of apt-get (the shape the deps step sanctions;
-      # never wrap npx), logs its output on failure, and the step has its own limit.
+      # apt .deb cache key, from values known WITHOUT touching apt: distro
+      # release (os-release), runner image build (ImageVersion), the engine,
+      # package-lock.json (pins the exact Playwright, hence its dependency
+      # list), and the ISO week (UTC). It self-invalidates when ubuntu-latest
+      # moves to a new release or image.
+      #
+      # This step used to `apt-get update` and resolve the exact package
+      # versions (install-deps --dry-run + apt-get install -s) and hash them
+      # into the key, at ~5-29s per a11y job (7 jobs; run 45264798478). That
+      # hash never guarded CORRECTNESS: the deps step below always runs its
+      # own strict `apt-get update`, seeds only .debs whose SHA256 matches the
+      # fresh signed index, and lets apt fetch anything else, so a stale entry
+      # degrades to a re-download, never to a missing or wrong package. Its
+      # only job was FRESHNESS: an exact hit is never re-saved, so without a
+      # key change a mid-image Ubuntu package bump would be re-downloaded by
+      # every run until the image moved. The week bucket bounds that at one
+      # week: main saves at most one new entry per engine, week, image and
+      # package-lock.json hash (a lockfile change mints a new entry within the
+      # same week), and PRs restore the newest one by prefix. A week, not a day, because
+      # each entry is ~35-55 MB and the 10 GiB cache cap is shared with the
+      # ~800 MB per-commit Go entries; a package bumped mid-week costs only
+      # that package's re-download until the next bucket.
+      # The restore-key prefix (engine+os) still seeds SHA-verified .debs on
+      # an image change. No apt call here, so the run 37672148659 hang (an
+      # unbounded refresh in this step) cannot recur.
       - name: Compute apt cache key (${{ matrix.engine }})
         id: apt-key
-        timeout-minutes: 5
+        timeout-minutes: 1
         run: |
           os=$(. /etc/os-release && echo "$ID-$VERSION_ID")
-          echo "os=$os" >> "$GITHUB_OUTPUT"
-          echo "img=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
-          if ! { sudo timeout -k 10 90 apt-get update; } >"$RUNNER_TEMP/apt-key-update.log" 2>&1; then
-            echo "::warning::apt-get update failed or timed out while computing the cache key"
-            tail -n 20 "$RUNNER_TEMP/apt-key-update.log"
-          fi
-          dry=$(npx playwright install-deps --dry-run ${{ matrix.engine }} || true)
-          pkgs=$(printf '%s\n' "$dry" | sed -nE 's/^  ([a-z0-9][a-z0-9.+:-]*)$/\1/p' | tr '\n' ' ')
-          inst=""
-          # shellcheck disable=SC2086 # word-splitting the package list is intended
-          [ -z "$pkgs" ] || inst=$(apt-get install -s --no-install-recommends $pkgs | grep '^Inst' || true)
-          pk=none
-          [ -z "$inst" ] || pk=$(printf '%s\n' "$inst" | sort | sha256sum | cut -c1-12)
-          echo "pk=$pk" >> "$GITHUB_OUTPUT"
-          echo "apt cache key parts: os=$os image=${ImageVersion:-unknown} pk=$pk"
+          week=$(date -u +%GW%V)
+          {
+            echo "os=$os"
+            echo "img=${ImageVersion:-unknown}"
+            echo "week=$week"
+          } >> "$GITHUB_OUTPUT"
+          echo "apt cache key parts: os=$os image=${ImageVersion:-unknown} week=$week"
 
       # Persist the .debs ACROSS PRs: every run restores, only main pushes save
       # (a PR-ref cache is invisible to other PRs). apt does NOT hash-check a
@@ -965,7 +987,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/playwright-apt/${{ matrix.engine }}
-          key: playwright-apt-${{ matrix.engine }}-${{ steps.apt-key.outputs.os }}-${{ steps.apt-key.outputs.img }}-${{ steps.apt-key.outputs.pk }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-apt-${{ matrix.engine }}-${{ steps.apt-key.outputs.os }}-${{ steps.apt-key.outputs.img }}-${{ hashFiles('package-lock.json') }}-${{ steps.apt-key.outputs.week }}
           restore-keys: |
             playwright-apt-${{ matrix.engine }}-${{ steps.apt-key.outputs.os }}-
 
@@ -1161,7 +1183,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/playwright-apt/${{ matrix.engine }}
-          key: playwright-apt-${{ matrix.engine }}-${{ steps.apt-key.outputs.os }}-${{ steps.apt-key.outputs.img }}-${{ steps.apt-key.outputs.pk }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-apt-${{ matrix.engine }}-${{ steps.apt-key.outputs.os }}-${{ steps.apt-key.outputs.img }}-${{ hashFiles('package-lock.json') }}-${{ steps.apt-key.outputs.week }}
 
       # The binary build ran here, serially and cold, for 32-50s per shard. It
       # is warm once a main push has saved an a11y-go- entry (see the restore
@@ -1178,8 +1200,8 @@ jobs:
         run: bash scripts/a11y-bg-build.sh wait "$RUNNER_TEMP/a11y-build"
 
       # Main pushes only (a PR-ref entry is invisible to other PRs), one shard
-      # only (entries are immutable: the other six would race to reserve the
-      # same key and fail with a warning), and only after a successful build,
+      # only (entries are immutable: every other shard would race to reserve
+      # the same key and fail with a warning), and only after a successful build,
       # so a failed build never publishes a half-filled cache. Skipped on an
       # exact hit: that entry already holds these inputs.
       - name: Save the a11y binary's Go cache
@@ -1755,16 +1777,21 @@ jobs:
     # update.
     name: Build Matrix (${{ matrix.goos }}, ${{ matrix.goarch }})
     runs-on: ubuntu-latest
-    needs: [changes, lint, coverage-floor]
+    # Depends on `changes` ONLY, so the cross-compiles run in parallel with the
+    # test shards instead of after them. They used to wait for lint and
+    # coverage-floor, which put five ~60s legs plus the Build aggregator AFTER
+    # the ~300s test/coverage chain on every PR (run 45264798478: legs
+    # 315-379s, Build 388s). Nothing here consumes an output or artifact of
+    # lint or coverage-floor (each leg checks out, compiles to /dev/null, and
+    # discards the result), so that ordering bought no correctness: Lint, Test
+    # and Coverage Floor are separate required checks and still block the
+    # merge on their own. The image publish, which DOES need the ordering,
+    # lives in docker-publish and keeps its gate there.
+    needs: [changes]
     # Run a placeholder leg for docs-only PRs, a single REAL representative
     # leg for workflow-only PRs (see changes.outputs.build_matrix), and the
-    # full matrix -- gated on lint/coverage-floor success -- for code changes.
-    if: |
-      always() &&
-      needs.changes.result == 'success' &&
-      (needs.changes.outputs.code != 'true' ||
-       (needs.lint.result == 'success' &&
-        (needs.coverage-floor.result == 'success' || needs.coverage-floor.result == 'skipped')))
+    # full matrix for code changes.
+    if: needs.changes.result == 'success'
     # Avoid a job-level `if: code == 'true'`: a skipped matrix job surfaces a check
     # named with the literal, unexpanded ${{ matrix.* }} template. Non-code PRs get
     # a single placeholder leg (skip=true, see the `changes` job) whose steps
@@ -1827,11 +1854,12 @@ jobs:
             echo "Build matrix failed or was cancelled: $result"
             exit 1
           fi
-          # build-matrix's own `if:` skips it (result=skipped) when code == 'true'
-          # but an upstream dependency (lint/coverage-floor) failed -- that is a
-          # real code change for which nothing was actually built, so "skipped"
-          # must not silently pass here the way it correctly does for a
-          # docs-only PR (code != 'true').
+          # build-matrix depends on `changes` alone now, so with CHANGES_RESULT
+          # already checked above a skip should be unreachable. Kept fail-closed
+          # anyway: if a dependency is ever added back to build-matrix, a skip
+          # on a real code change means nothing was built, so "skipped" must
+          # not silently pass here the way it correctly does for a docs-only
+          # PR (code != 'true').
           if [ "$CODE_CHANGED" = "true" ] && [ "$result" = "skipped" ]; then
             echo "Build matrix was skipped for a code change (an upstream dependency did not succeed): $result"
             exit 1
@@ -1872,15 +1900,85 @@ jobs:
             echo "::warning::Actions cache usage ${usage_gib} GiB exceeds 8 GiB warning threshold (cap = 10 GiB). Cache thrash risk -- consider pruning stale entries."
           fi
 
+  # The image build is split into two jobs because `needs:` cannot be
+  # conditional, and the two events want opposite dependency sets:
+  #   - docker (PRs): a build-only check (no push) that catches Dockerfile
+  #     regressions. It depends on `changes` alone so it runs in parallel with
+  #     the test shards; correctness is gated by the required Test / Lint /
+  #     Coverage Floor checks, not by this job. It used to wait for all three,
+  #     which put it after the ~300s test/coverage chain (run 45264798478:
+  #     315-374s).
+  #   - docker-publish (push to main): builds AND pushes, gated on the
+  #     REQUIRED summary checks lint-summary (Lint), test-summary (Test) and
+  #     coverage-floor-summary (Coverage Floor), not on their worker jobs.
+  #     Those summaries are what branch protection requires, and lint-summary
+  #     also runs its own action-pin drift guard that the worker `lint` job
+  #     does not, so gating on the workers could publish an image for a commit
+  #     whose required Lint check failed. Each summary fails when its worker
+  #     failed, was cancelled or was skipped on a code change, so summary
+  #     success implies worker success here (docker-publish only runs when
+  #     code == 'true'). Never publish an image for a commit whose required
+  #     checks failed: with no always() in its `if:`, a failed, cancelled or
+  #     skipped dependency skips the publish. Push-to-main only, so this
+  #     ordering adds no PR wall time.
+  # Neither is a required check, so the leg that does not apply to an event
+  # sitting at `skipped` blocks nothing. Keep the two jobs' build inputs
+  # (context, file) identical so the PR check builds what main publishes.
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
-    # On push-to-main: gate on test (never publish an image for a commit whose
-    # tests failed). On PRs: run a build-only check (no push) to catch
-    # Dockerfile regressions early; test is not a dependency here since the
-    # PR test gate already covers correctness.
-    needs: [changes, lint, test, coverage-floor]
-    if: needs.changes.outputs.code == 'true' && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Docker Hub rate limits anonymous pulls (and so does ECR Public), so
+      # log in before anything pulls from it: the base images, plus
+      # moby/buildkit (setup-buildx) and tonistiivi/binfmt (setup-qemu) where
+      # those run (#3487). Secrets never reach fork pull requests, and the
+      # token may not be set yet: then the job still runs, pulls anonymously,
+      # and says so with a warning. `secrets` is not allowed in a step `if:`,
+      # hence the separate check step.
+      - name: Check Docker Hub credentials
+        id: dockerhub
+        env:
+          HAS_DOCKERHUB_CREDS: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          if [ "$HAS_DOCKERHUB_CREDS" = "true" ]; then
+            echo "login=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "login=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Anonymous Docker Hub pulls::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are not available to this run (a fork pull request, or the secrets are not set). Pulling from Docker Hub anonymously, which is rate limited and may fail with 429 Too Many Requests."
+          fi
+
+      - name: Log in to Docker Hub
+        if: steps.dockerhub.outputs.login == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: build/docker/Dockerfile
+          push: false
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.sha }}
+
+  docker-publish:
+    name: Docker Publish
+    runs-on: ubuntu-latest
+    # Publish gate: see the comment above `docker`. Do not drop lint-summary,
+    # test-summary or coverage-floor-summary from this list (and do not swap
+    # them back for the worker jobs), and do not add always() to the `if:`.
+    needs: [changes, lint-summary, test-summary, coverage-floor-summary]
+    if: needs.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: write
@@ -1916,7 +2014,6 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -1928,6 +2025,6 @@ jobs:
         with:
           context: .
           file: build/docker/Dockerfile
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          push: true
           tags: |
             ghcr.io/${{ github.repository }}:${{ github.sha }}
