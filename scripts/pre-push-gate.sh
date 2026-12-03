@@ -283,6 +283,15 @@ bash "$SCRIPT_DIR/a11y-select.sh" --check
 bash "$SCRIPT_DIR/test-a11y-select.sh"
 
 echo ""
+gate_step "Go test shard partition is exact (#3664)"
+# Every top-level test of api/rule/maintenance must land in exactly one
+# "<base>-<n>" bucket, and the matrix bucket count must match the packer. Pure
+# python3 + grep over the tree (no compile), ~1s. Mirrored by CI's "Gate
+# Invariant" job (gate.yml).
+bash "$SCRIPT_DIR/check-go-shards.sh"
+bash "$SCRIPT_DIR/test-check-go-shards.sh"
+
+echo ""
 gate_step "parsed git diffs use plain output (#3446)"
 # A developer's external diff tool, textconv or color config must not change
 # what a check parses. Mirrored by CI's "Gate Invariant" job (gate.yml).
