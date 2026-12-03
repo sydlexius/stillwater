@@ -628,9 +628,11 @@ jobs:
           # runs (run 47015914106 attempts 1-3 and 47013222620 attempts 1-3), of
           # each file's wall time between list-reporter lines (beforeAll hooks
           # included). Firefox totals ~949s of tests. At x4 the bins held
-          # ~237s each and, as the slowest jobs of the run, ended ~338-364s
-          # after run start, past the Go test / Coverage Floor chain
-          # (~300-345s). x5 gives each of the two big files a runner of its
+          # ~237s each and the slowest firefox job ended ~325-364s after run
+          # start (on run 47015914106, where builds no longer wait on tests,
+          # those were the slowest jobs of the run), past the Go test /
+          # Coverage Floor chain (~300-345s). x5 gives each of the two big
+          # files a runner of its
           # OWN (contrast ~218s, muted-text-contrast ~201s) and packs the rest
           # into three ~177s bins. contrast.spec.js alone is now the floor: one
           # file cannot be split across runners, so a 6th bin buys nothing
@@ -1197,8 +1199,8 @@ jobs:
         run: bash scripts/a11y-bg-build.sh wait "$RUNNER_TEMP/a11y-build"
 
       # Main pushes only (a PR-ref entry is invisible to other PRs), one shard
-      # only (entries are immutable: the other six would race to reserve the
-      # same key and fail with a warning), and only after a successful build,
+      # only (entries are immutable: every other shard would race to reserve
+      # the same key and fail with a warning), and only after a successful build,
       # so a failed build never publishes a half-filled cache. Skipped on an
       # exact hit: that entry already holds these inputs.
       - name: Save the a11y binary's Go cache
