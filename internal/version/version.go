@@ -22,3 +22,5 @@ var (
 	Date      = "unknown"
 	BuildType = ""
 )
+
+// CI timing probe (throwaway; never merge).
