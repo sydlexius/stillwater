@@ -385,6 +385,9 @@ func escapeQuotes(s string) string {
 // It returns an error if the expected test job (testJobID) is absent from the
 // workflow, which indicates a structural change that needs generator attention.
 // An empty shard list (job present but no matrix) is a distinct, non-error case.
+// partitionedShardRE matches a "<base>-<n>" bucket of a partitioned test shard.
+var partitionedShardRE = regexp.MustCompile(`^(.+)-(\d+)$`)
+
 func renderShardSection(wf *ciWorkflow) (string, error) {
 	var testJob *ciJob
 	for i := range wf.Jobs {
@@ -420,17 +423,18 @@ func renderShardSection(wf *ciWorkflow) (string, error) {
 		case shard == "rest":
 			pkgs = "_dynamic_"
 			partition = "Remainder: all packages not covered by a named shard, derived at runtime to auto-include new packages"
-		case strings.HasSuffix(shard, "-1") || strings.HasSuffix(shard, "-2"):
-			// The -N suffix is a ci.yml convention (case *-[12] in the shard
-			// resolver); it is not enforced here beyond the suffix check.
-			n := shard[len(shard)-1:]
-			base := shard[:len(shard)-2]
+		case partitionedShardRE.MatchString(shard):
+			// The -N suffix is a ci.yml convention (scripts/go-shard-pack.py
+			// derives the bucket count from the matrix); it is not enforced here
+			// beyond the suffix match.
+			sm := partitionedShardRE.FindStringSubmatch(shard)
+			base, n := sm[1], sm[2]
 			if v, ok := shardMap[base]; ok {
 				pkgs = v
 			} else {
 				pkgs = "./" + base + "/..."
 			}
-			partition = fmt.Sprintf("Partitioned shard %s of 2: test functions split by round-robin over sorted names", n)
+			partition = fmt.Sprintf("Partitioned shard %s: test functions packed into buckets by measured duration (scripts/go-shard-pack.py)", n)
 		default:
 			if v, ok := shardMap[shard]; ok {
 				pkgs = v

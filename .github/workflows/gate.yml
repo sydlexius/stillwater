@@ -787,6 +787,16 @@ jobs:
           A11Y_SHARDS_LIST: require
         run: bash scripts/test-check-a11y-shards.sh
 
+      # Go test shard partition (#3664): api/rule/maintenance tests are packed
+      # into buckets by scripts/go-shard-pack.py; this proves none is dropped or
+      # duplicated and the matrix bucket count matches. setup-go above is why
+      # the required `go test -list` cross-check (the default) can run.
+      - name: Check Go test shards run every test exactly once
+        run: bash scripts/check-go-shards.sh
+
+      - name: Go shard guard self-test
+        run: bash scripts/test-check-go-shards.sh
+
       - name: a11y background binary build self-test
         run: bash scripts/test-a11y-bg-build.sh
 
