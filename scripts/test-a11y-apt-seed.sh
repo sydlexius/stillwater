@@ -137,6 +137,8 @@ out_has() { if grep -qF -- "$2" "$OUT"; then ok "$1"; else bad "$1" "missing [$2
 out_lacks() { if grep -qF -- "$2" "$OUT"; then bad "$1" "unexpected [$2] in: $(tr '\n' '|' < "$OUT")"; else ok "$1"; fi; }
 # a global bail: nothing seeded AND the bail's own message (not another bail's).
 expect_bail() { expect_nothing "$1"; out_has "$1: reports [$2]" "$2"; }
+# the full warning line, exactly (a substring match hid a stray '?' where awk's newline was masked).
+out_line_is() { if grep -qxF -- "$2" "$OUT"; then ok "$1"; else bad "$1" "no line exactly [$2] in: $(tr '\n' '|' < "$OUT")"; fi; }
 # a per-file skip: nothing seeded, the file named in the skip line.
 expect_skip() { expect_nothing "$1"; out_has "$1: skip diagnostic" "skipping unverified cached package: $2"; }
 argv_is() { # name expected ('|'-joined lines)
@@ -323,6 +325,7 @@ printf 'Package: a\nArchitecture: amd64\nSHA256: %s\n\n' "$h" > "$C/show"
 expect_bail "stanza missing Version" "stanza missing a field"
 printf 'Package: a\nArchitecture: amd64\nVersion: 1.0\n\n' > "$C/show"
 expect_bail "stanza missing SHA256" "stanza missing a field"
+out_line_is "stanza missing SHA256: exact bail line, no stray ?" "a11y-apt-seed: apt-cache show output rejected (stanza missing a field); seeding nothing"
 printf 'Package: a\nArchitecture: amd64\nVersion: 1.0\nSHA256: %s\nwhat is this line\n\n' "$h" > "$C/show"
 expect_bail "garbage line in a stanza" "unexpected line"
 printf ' orphan continuation\nPackage: a\nArchitecture: amd64\nVersion: 1.0\nSHA256: %s\n\n' "$h" > "$C/show"

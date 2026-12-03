@@ -183,7 +183,7 @@ else
     # `exit` in a rule lands here with bad set (already reported by die()).
     END { if (bad != "") exit 1; flush() }
   ' "$work/show.txt" > "$work/index.tsv" 2> "$work/awk.err"; then
-    bail "apt-cache show output rejected ($(head -n1 "$work/awk.err" | tr -c '[:alnum:] .:_+~/=-' '?'))"
+    bail "apt-cache show output rejected ($(head -n1 "$work/awk.err" | tr -c '[:alnum:] .:_+~/=\n-' '?'))"
   fi
 fi
 
