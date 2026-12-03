@@ -278,6 +278,9 @@ A11Y_SHARDS_LIST=$shards_list bash "$SCRIPT_DIR/test-check-a11y-shards.sh"
 # The a11y-test job's background binary build (start/wait): every failure
 # class must fail the wait step loudly. Hermetic (fake go), ~10s.
 bash "$SCRIPT_DIR/test-a11y-bg-build.sh"
+# The a11y-test job's apt seeding (root-install trust boundary, #3666): only
+# index-verified .debs are seeded, fail closed. Hermetic (fake apt-cache), ~2s.
+bash "$SCRIPT_DIR/test-a11y-apt-seed.sh"
 bash "$SCRIPT_DIR/test-a11y-scope.sh"
 bash "$SCRIPT_DIR/a11y-select.sh" --check
 bash "$SCRIPT_DIR/test-a11y-select.sh"

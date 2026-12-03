@@ -826,8 +826,8 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      # A DEDICATED, warm build cache for exactly this binary (and the templ
-      # tool): GOCACHE + GOMODCACHE as left by the build below, ~250 MB
+      # A DEDICATED, warm build cache for exactly this binary:
+      # GOCACHE + GOMODCACHE as left by the build below, ~250 MB
       # compressed. NOT the primer's `Linux-go-` entry: that one is ~1.1 GB of
       # race-instrumented test objects and restores in 18-35s, more than this
       # build costs cold. Measured locally, a warm rebuild is ~1s plus the
@@ -852,13 +852,17 @@ jobs:
             a11y-go-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
             a11y-go-${{ runner.os }}-
 
-      # BUILD ORDER: templ + Tailwind first, then the binary build in the
+      # BUILD ORDER: Tailwind first, then the binary build in the
       # BACKGROUND, then node/npm/browser/apt setup while it compiles. The build
       # was the longest setup step (32-50s cold, ~45s median); the node,
       # browser and apt steps after it take ~25-50s, so the build now runs
       # under them instead of after them. Tailwind must FINISH before `go build` starts:
-      # web/static/embed.go embeds css/ (styles.css is Tailwind's output), and
-      # the templ output is compiled in. Nothing after the start step writes a
+      # web/static/embed.go embeds css/ (styles.css is Tailwind's output). There
+      # is deliberately NO `templ generate` here (#3666): the *_templ.go output
+      # is committed, the Lint job's "Verify generated files are up-to-date"
+      # fails any PR whose output is stale, and the `changes` job's `code`
+      # filter (**/*.templ, **/*.go) is what runs Lint, so a stale tree never
+      # reaches a green a11y verdict. Nothing after the start step writes a
       # file the build reads (npm ci writes node_modules/, and the browser/apt
       # steps write outside the checkout). scripts/check-a11y-shards.sh
       # enforces this order by step name, and rejects any step between the
@@ -876,9 +880,6 @@ jobs:
       #     a run that restores an a11y-go- entry can show it, and only a main
       #     push saves one, so no PR sees it before the first main push after
       #     this lands; re-measure then.
-      - name: Generate templ
-        run: go tool templ generate
-
       - uses: $/.github/actions/setup-tailwind
 
       - name: Build Tailwind CSS
@@ -1127,20 +1128,18 @@ jobs:
           sudo apt-get update
 
           # Seed the apt archive from the restored cache, but ONLY .debs whose
-          # SHA256 matches the signed index: apt checks just the size of a .deb
-          # already in the archive, so an unverified seed would install
-          # attacker-controlled bytes as root. Stale versions simply mismatch.
-          for f in "$cache_dir"/*.deb; do
-            [ -e "$f" ] || break
-            # shellcheck disable=SC2016 # dpkg-deb format string, not shell
-            meta=$(dpkg-deb -W --showformat='${Package}:${Architecture}=${Version}' "$f" 2>/dev/null) || continue
-            want=$(apt-cache show --no-all-versions "$meta" 2>/dev/null | sed -n 's/^SHA256: //p' | head -n1)
-            if [ -n "$want" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$want" ]; then
-              sudo cp "$f" /var/cache/apt/archives/
-            else
-              echo "skipping unverified cached package: $f"
-            fi
-          done
+          # name, architecture, version and SHA256 match the signed index just
+          # fetched: apt checks just the size of a .deb already in the archive,
+          # so an unverified seed would install attacker-controlled bytes as
+          # root. Stale versions simply mismatch. The script fails CLOSED (any
+          # doubt seeds nothing and apt downloads normally) and batches the
+          # checks into two apt-cache calls (pkgnames, show) and one sha256sum
+          # call (#3666). It exits 0 on every planned bail, printing a
+          # ::warning:: annotation so a seeder that has stopped working is
+          # visible; the `||` below catches only an UNPLANNED failure (a crash
+          # or a bug). Its self-test is scripts/test-a11y-apt-seed.sh.
+          bash scripts/a11y-apt-seed.sh "$cache_dir" \
+            || echo "::warning::a11y-apt-seed.sh failed unexpectedly; continuing with a normal network install"
 
           # Prefetch the exact package set Playwright will install. `--dry-run`
           # (1.63) runs `apt-get install -s` and prints "Missing system
