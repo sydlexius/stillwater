@@ -956,8 +956,9 @@ jobs:
       # only job was FRESHNESS: an exact hit is never re-saved, so without a
       # key change a mid-image Ubuntu package bump would be re-downloaded by
       # every run until the image moved. The week bucket bounds that at one
-      # week: main saves at most one new entry per engine per week and image,
-      # and PRs restore the newest one by prefix. A week, not a day, because
+      # week: main saves at most one new entry per engine, week, image and
+      # package-lock.json hash (a lockfile change mints a new entry within the
+      # same week), and PRs restore the newest one by prefix. A week, not a day, because
       # each entry is ~35-55 MB and the 10 GiB cache cap is shared with the
       # ~800 MB per-commit Go entries; a package bumped mid-week costs only
       # that package's re-download until the next bucket.
@@ -1907,10 +1908,19 @@ jobs:
   #     Coverage Floor checks, not by this job. It used to wait for all three,
   #     which put it after the ~300s test/coverage chain (run 45264798478:
   #     315-374s).
-  #   - docker-publish (push to main): builds AND pushes, gated on lint, test
-  #     and coverage-floor. Never publish an image for a commit whose tests
-  #     failed: with no always() in its `if:`, a failed, cancelled or skipped
-  #     dependency skips the publish.
+  #   - docker-publish (push to main): builds AND pushes, gated on the
+  #     REQUIRED summary checks lint-summary (Lint), test-summary (Test) and
+  #     coverage-floor-summary (Coverage Floor), not on their worker jobs.
+  #     Those summaries are what branch protection requires, and lint-summary
+  #     also runs its own action-pin drift guard that the worker `lint` job
+  #     does not, so gating on the workers could publish an image for a commit
+  #     whose required Lint check failed. Each summary fails when its worker
+  #     failed, was cancelled or was skipped on a code change, so summary
+  #     success implies worker success here (docker-publish only runs when
+  #     code == 'true'). Never publish an image for a commit whose required
+  #     checks failed: with no always() in its `if:`, a failed, cancelled or
+  #     skipped dependency skips the publish. Push-to-main only, so this
+  #     ordering adds no PR wall time.
   # Neither is a required check, so the leg that does not apply to an event
   # sitting at `skipped` blocks nothing. Keep the two jobs' build inputs
   # (context, file) identical so the PR check builds what main publishes.
@@ -1964,9 +1974,10 @@ jobs:
   docker-publish:
     name: Docker Publish
     runs-on: ubuntu-latest
-    # Publish gate: see the comment above `docker`. Do not drop lint, test or
-    # coverage-floor from this list, and do not add always() to the `if:`.
-    needs: [changes, lint, test, coverage-floor]
+    # Publish gate: see the comment above `docker`. Do not drop lint-summary,
+    # test-summary or coverage-floor-summary from this list (and do not swap
+    # them back for the worker jobs), and do not add always() to the `if:`.
+    needs: [changes, lint-summary, test-summary, coverage-floor-summary]
     if: needs.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read

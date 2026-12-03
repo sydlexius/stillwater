@@ -44,9 +44,9 @@ flowchart TD
     changes --> css_lint
     changes --> docker
     changes --> docker_publish
-    lint --> docker_publish
-    test --> docker_publish
-    coverage_floor --> docker_publish
+    lint_summary --> docker_publish
+    test_summary --> docker_publish
+    coverage_floor_summary --> docker_publish
     changes --> go_cache_primer
     changes --> js_test
     changes --> lint
