@@ -120,3 +120,11 @@ __pycache__/
 # Machine-local session checkpoint (resume state; read on demand, not committed)
 SESSION-STATE.md
 .session/
+
+# Gortex code-intelligence output (machine-local; `gortex init` regenerates it)
+.claude/skills/generated/
+.agents/skills/gortex-*/
+.github/skills/gortex-*/
+.opencode/skills/gortex-*/
+/opencode.json
+/AGENTS.md
