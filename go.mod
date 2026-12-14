@@ -1,6 +1,6 @@
 module github.com/sydlexius/stillwater
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/BurntSushi/toml v1.6.0
@@ -15,10 +15,10 @@ require (
 	github.com/quic-go/quic-go v0.66.0
 	github.com/srwiley/oksvg v0.0.0-20221011165216-be6e8873101c
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
 	golang.org/x/mod v0.43.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0

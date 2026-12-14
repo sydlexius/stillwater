@@ -60,7 +60,7 @@ Grab the archive for your platform from the [latest release](https://github.com/
 Replace `<VERSION>` in the URLs above with the current release tag from the [releases page](https://github.com/sydlexius/stillwater/releases/latest) (e.g., `1.0.0`).
 
 !!! tip "Or install with Go"
-    If you have a Go 1.27.4+ toolchain, you can build from source directly:
+    If you have a Go 1.27.5+ toolchain, you can build from source directly:
 
     ```bash
     go install github.com/sydlexius/stillwater/cmd/stillwater@latest
