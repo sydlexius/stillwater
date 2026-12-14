@@ -25,7 +25,7 @@ Closes #
 ## Test plan
 
 - [ ] New or changed functionality in this PR is covered by tests.
-- [ ] `go test -race ./...` passes locally.
+- [ ] Targeted `go test -race` on the changed packages passes locally (CI runs the full race suite).
 - [ ] `bash scripts/pre-push-gate.sh` passes locally.
 - [ ] Manual UAT steps (list the specific flows exercised):
   - [ ]

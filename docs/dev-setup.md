@@ -162,7 +162,7 @@ make fmt          # or: go fmt ./... && go tool templ fmt web/
 # Run linter
 make lint         # or: golangci-lint run ./...
 
-# Run tests
+# Run the full race suite (optional locally; CI runs it)
 make test         # or: go test -race -count=1 ./...
 ```
 
@@ -236,7 +236,10 @@ go tool cover -func=bruno-coverage.out | tail -1
 # All tests
 go test -v -count=1 ./...
 
-# With race detector (requires CGO, not available on MSYS_NT/Windows without GCC)
+# Race detector on the packages you changed (requires CGO, not available on MSYS_NT/Windows without GCC)
+go test -v -race -count=1 ./internal/image/...
+
+# Full race suite (optional locally; CI runs it)
 go test -v -race -count=1 ./...
 
 # Single package

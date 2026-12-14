@@ -13,7 +13,7 @@ participating you agree to abide by its terms.
 
 See [Dev setup](https://github.com/sydlexius/stillwater/blob/main/docs/dev-setup.md) for the full setup. Quick summary:
 
-- Go 1.26 or newer
+- Go 1.27.4 or newer
 - Tailwind CSS standalone CLI (no Node.js required; see Dev setup for download
   instructions)
 - `make build` produces a working binary; `make dev` enables hot reload
@@ -21,9 +21,13 @@ See [Dev setup](https://github.com/sydlexius/stillwater/blob/main/docs/dev-setup
 
 ## Running tests
 
+Race-test the packages you changed; CI runs the full race suite.
+
 ```bash
-go test -race ./...
-# or, equivalent
+# The packages you changed, for example:
+go test -race ./internal/image/...
+
+# Optional: the full race suite, as CI runs it
 make test
 ```
 
