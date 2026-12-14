@@ -19,3 +19,45 @@ ignore:
       type: go-module
     review-by: "2027-01-20"
     reason: "openpgp sub-package unused (only acme/autocert/bcrypt/pbkdf2 imported); no fixed version exists"
+
+  # BusyBox 1.38.0 (Alpine 3.25): three denial-of-service CVEs that Grype matches
+  # by version, because Alpine's security database lists no fix for them.
+  # upstream-name covers every apk built from the busybox source package (in this
+  # image: busybox, busybox-binsh, ssl_client). fix-state: unknown makes a finding
+  # come back as soon as Alpine lists a fix.
+  #   CVE-2026-38753  awk_sub() use-after-free, unfixed. Needs a crafted awk
+  #                   script; entrypoint.sh runs one fixed awk program with no
+  #                   sub/gsub.
+  #   CVE-2026-38754  ash ifsbreakup() out-of-bounds read. Already patched in the
+  #                   installed apk (aports patch 0040-ash-fix-out-of-bounds-read-
+  #                   in-ifsbreakup.patch) but not recorded in secfixes, so this is
+  #                   a false positive.
+  #   CVE-2026-38755  ash crash on unbounded shell function recursion, unfixed
+  #                   (https://lists.busybox.net/pipermail/busybox/2026-June/092354.html).
+  #                   The image's scripts define no function.
+  # The stillwater binary never starts another process, so no request reaches them.
+  # Checked 2026-12-14 against 1.38.0-r9. Alpine tracks all three in
+  # https://gitlab.alpinelinux.org/alpine/aports/-/work_items/18557
+  # Re-check (prints BusyBox's recorded fixes; look for the three IDs):
+  #   curl -fsS https://secdb.alpinelinux.org/v3.25/main.json | jq '.packages[].pkg | select(.name=="busybox") | .secfixes'
+  - vulnerability: CVE-2026-38753
+    fix-state: unknown
+    package:
+      upstream-name: busybox
+      type: apk
+    review-by: "2027-01-14"
+    reason: "BusyBox awk_sub() DoS needs a crafted awk script; the image runs one fixed awk program without sub/gsub; unfixed in Alpine"
+  - vulnerability: CVE-2026-38754
+    fix-state: unknown
+    package:
+      upstream-name: busybox
+      type: apk
+    review-by: "2027-01-14"
+    reason: "False positive: the installed apk already carries the ifsbreakup() patch, but Alpine does not list it in secfixes"
+  - vulnerability: CVE-2026-38755
+    fix-state: unknown
+    package:
+      upstream-name: busybox
+      type: apk
+    review-by: "2027-01-14"
+    reason: "BusyBox ash DoS needs unbounded shell function recursion; image scripts define no functions; unfixed in Alpine"
