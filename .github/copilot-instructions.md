@@ -3,7 +3,7 @@
 ## Project summary
 
 Stillwater is a self-hosted web application for managing artist/composer
-metadata (NFO files) and images across media platforms. Built with Go 1.27+,
+metadata (NFO files) and images across media platforms. Built with Go 1.27.4+,
 net/http stdlib routing, SQLite (modernc.org/sqlite, no CGO), HTMX, Templ
 templates, and Tailwind CSS. Structured logging via slog.
 
