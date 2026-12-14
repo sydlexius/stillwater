@@ -19,7 +19,7 @@ Closes #
 
 ## Test plan
 
-- [ ] `go test -race ./...` passes locally.
+- [ ] Targeted `go test -race` on the changed packages passes locally (CI runs the full race suite).
 - [ ] `bash scripts/pre-push-gate.sh` passes locally.
 - [ ] Reviewer follow-ups (anything you want a second pair of eyes on):
   - [ ]

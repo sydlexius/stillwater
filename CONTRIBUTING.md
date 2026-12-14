@@ -13,7 +13,7 @@ participating you agree to abide by its terms.
 
 See [Dev setup](https://github.com/sydlexius/stillwater/blob/main/docs/dev-setup.md) for the full setup. Quick summary:
 
-- Go 1.26 or newer
+- Go 1.27 or newer
 - Tailwind CSS standalone CLI (no Node.js required; see Dev setup for download
   instructions)
 - `make build` produces a working binary; `make dev` enables hot reload
@@ -26,6 +26,9 @@ go test -race ./...
 # or, equivalent
 make test
 ```
+
+For a quick check while you work, race-test only the packages you changed; CI
+runs the full race suite.
 
 Integration tests use real SQLite via `modernc.org/sqlite`. The race detector
 is required when changing concurrent code (goroutines, shared state,

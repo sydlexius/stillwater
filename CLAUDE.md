@@ -156,7 +156,7 @@ Default when no hint: Sonnet + Plan Mode + medium effort for features; Sonnet + 
 - **Architectural decisions:** See `docs/architecture-decisions.md`
 - **Database schema:** `internal/database/migrations/001_initial_schema.sql`; interfaces in `internal/artist/repository.go`
 - **Rule engine:** Fix-all uses in-memory progress tracker (mutex-protected), one at a time (409 on concurrent starts). `FixResult` states: `Fixed`, `Dismissed`, neither. Rules have enabled toggle + automation mode (`manual`/`auto`).
-- **Tests:** Integration tests use real SQLite. Run `go test -race ./...` for concurrent code (goroutines, shared state, background workers). Native on macOS.
+- **Tests:** Integration tests use real SQLite. For concurrent code (goroutines, shared state, background workers), run a targeted, captured `go test -race` on the changed packages; CI runs the full race suite. Native on macOS.
 - **Security:** API keys encrypted at rest (AES-256-GCM). Scrub sensitive values from logs. CSRF on state-changing requests. Validate at API boundary.
 
 ## Filing Issues
