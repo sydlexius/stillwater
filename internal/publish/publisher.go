@@ -452,7 +452,7 @@ func (p *Publisher) SetCollisionNotifier(n *collision.Notifier, idx FanartIdenti
 // platform item, so a later cleanup can tell Stillwater-written images from
 // ones an operator added (#3175). *pushledger.Ledger implements it.
 type FanartPushLedger interface {
-	Record(ctx context.Context, connectionID, platformArtistID, contentHash string) error
+	Record(ctx context.Context, connectionID, serverURL, platformArtistID, contentHash string) error
 }
 
 // defaultLedgerWriteTimeout bounds one synchronous ledger write. The writes run
@@ -476,6 +476,11 @@ type landedFanart struct {
 	conn   *connection.Connection
 	pid    artist.PlatformID
 	data   []byte // the exact bytes sent; hashed when the row is written
+	// serverURL is conn.URL captured when the upload was noted. The row is
+	// written later, after the repair, so the label must not be read from conn
+	// then: an edit to the connection in between must not relabel bytes the OLD
+	// server received with the NEW URL.
+	serverURL string
 }
 
 // fanartLedgerBatch collects the uploads that landed during one push so the
@@ -499,11 +504,15 @@ type fanartLedgerBatch struct {
 // repair scope to wait for (a direct caller of the upload helpers), so it
 // records immediately rather than dropping the row.
 func (p *Publisher) noteFanartLanded(ctx context.Context, b *fanartLedgerBatch, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, data []byte) {
+	serverURL := ""
+	if conn != nil {
+		serverURL = conn.URL
+	}
 	if b == nil {
-		p.recordFanartPush(ctx, a, conn, pid, data)
+		p.recordFanartPush(ctx, a, conn, serverURL, pid, data)
 		return
 	}
-	b.landed = append(b.landed, landedFanart{artist: a, conn: conn, pid: pid, data: data})
+	b.landed = append(b.landed, landedFanart{artist: a, conn: conn, pid: pid, data: data, serverURL: serverURL})
 }
 
 // flushFanartLedger writes every queued row. recordFanartPush applies the Emby
@@ -514,7 +523,7 @@ func (p *Publisher) flushFanartLedger(ctx context.Context, b *fanartLedgerBatch)
 	}
 	for i := range b.landed {
 		l := &b.landed[i] // by pointer: the struct is large enough that copying it per row is wasteful
-		p.recordFanartPush(ctx, l.artist, l.conn, l.pid, l.data)
+		p.recordFanartPush(ctx, l.artist, l.conn, l.serverURL, l.pid, l.data)
 	}
 	b.landed = nil
 }
@@ -528,9 +537,13 @@ func (p *Publisher) flushFanartLedger(ctx context.Context, b *fanartLedgerBatch)
 // Only connections that replace by index (Emby) are recorded. Jellyfin appends
 // and resyncs the whole set, so a per-image ledger has no meaning there.
 //
+// serverURL is the URL of the server the bytes were sent to (the uploading
+// connection's URL when the upload was noted); rows are scoped to it, so a later
+// URL edit starts with no proof. It is never logged.
+//
 // It never fails the push: the bytes already landed, and a missing row only
 // means the image is later treated as not Stillwater's, which is the safe side.
-func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, data []byte) {
+func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn *connection.Connection, serverURL string, pid artist.PlatformID, data []byte) {
 	if p == nil || conn == nil || !connection.SupportsIndexedBackdropReplace(conn.Type) {
 		return
 	}
@@ -550,7 +563,7 @@ func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	if err := p.pushLedger.Record(wctx, pid.ConnectionID, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
+	if err := p.pushLedger.Record(wctx, pid.ConnectionID, serverURL, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
 		p.logger.Warn("recording fanart push in the ledger; the push itself succeeded",
 			slog.String("connection", conn.Name), slog.String("platform_artist_id", pid.PlatformArtistID),
 			slog.String("artist_id", a.ID), slog.String("artist", artistDisplayName(a)),

@@ -66,7 +66,7 @@ func newLedgerFixtureServing(t *testing.T, connType string, peer *publishtest.Pe
 // recorded returns the ledger's hashes for the fixture's platform item.
 func (f *ledgerFixture) recorded(t *testing.T) []string {
 	t.Helper()
-	got, err := f.p.pushLedger.(*pushledger.Ledger).Hashes(context.Background(), f.pid.ConnectionID, f.pid.PlatformArtistID)
+	got, err := f.p.pushLedger.(*pushledger.Ledger).Hashes(context.Background(), f.pid.ConnectionID, f.conn.URL, f.pid.PlatformArtistID)
 	if err != nil {
 		t.Fatalf("reading ledger: %v", err)
 	}
@@ -283,11 +283,64 @@ type errLedger struct {
 	calls int
 }
 
-func (l *errLedger) Record(context.Context, string, string, string) error {
+func (l *errLedger) Record(context.Context, string, string, string, string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls++
 	return errors.New("disk full")
+}
+
+// TestFanartPush_Emby_LedgerRowsDoNotSurviveAURLEdit pins that provenance is
+// per server: after a real push, editing the connection's URL through
+// connection.Service.Update (the id is kept) leaves the new URL with no proof
+// while the old URL still holds the pushed hashes.
+func TestFanartPush_Emby_LedgerRowsDoNotSurviveAURLEdit(t *testing.T) {
+	ctx := context.Background()
+	local := [][]byte{bandJPEG(t, 171), bandJPEG(t, 172)}
+	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+	if w := f.p.SyncAllFanartToPlatforms(ctx, f.a); len(w) != 0 {
+		t.Fatalf("push warnings = %v, want none", w)
+	}
+	oldURL := f.conn.URL
+	led := f.p.pushLedger.(*pushledger.Ledger)
+	if got, _ := led.Hashes(ctx, f.pid.ConnectionID, oldURL, f.pid.PlatformArtistID); len(got) != len(local) {
+		t.Fatalf("precondition: the push recorded %v under the old URL, want %d hashes", got, len(local))
+	}
+
+	edited, err := f.p.connectionService.GetByID(ctx, f.pid.ConnectionID)
+	if err != nil {
+		t.Fatalf("reloading connection: %v", err)
+	}
+	edited.URL = "http://127.0.0.1:2"
+	if err := f.p.connectionService.(*connection.Service).Update(ctx, edited); err != nil {
+		t.Fatalf("editing connection URL: %v", err)
+	}
+	if got, err := led.Hashes(ctx, f.pid.ConnectionID, edited.URL, f.pid.PlatformArtistID); err != nil || len(got) != 0 {
+		t.Errorf("new URL holds %v, %v; want no proof after a URL edit", got, err)
+	}
+	if got, _ := led.Hashes(ctx, f.pid.ConnectionID, oldURL, f.pid.PlatformArtistID); !slices.Equal(got, f.peerHashes()) {
+		t.Errorf("old URL holds %v, want the pushed hashes %v", got, f.peerHashes())
+	}
+}
+
+// TestFanartLedgerBatch_LabelsRowWithURLAtNoteTime pins that a queued upload is
+// recorded under the URL the connection had when the upload was noted, even if
+// the same *Connection value is edited before the flush.
+func TestFanartLedgerBatch_LabelsRowWithURLAtNoteTime(t *testing.T) {
+	ctx := context.Background()
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	oldURL := f.conn.URL
+	b := &fanartLedgerBatch{}
+	f.p.noteFanartLanded(ctx, b, f.a, f.conn, f.pid, []byte("x"))
+	f.conn.URL = "http://127.0.0.1:2" // an edit between the upload and the flush
+	f.p.flushFanartLedger(ctx, b)
+	led := f.p.pushLedger.(*pushledger.Ledger)
+	if got, _ := led.Hashes(ctx, f.pid.ConnectionID, oldURL, f.pid.PlatformArtistID); len(got) != 1 {
+		t.Errorf("old URL holds %v, want the queued row", got)
+	}
+	if got, _ := led.Hashes(ctx, f.pid.ConnectionID, f.conn.URL, f.pid.PlatformArtistID); len(got) != 0 {
+		t.Errorf("edited URL holds %v, want nothing: the row was relabelled", got)
+	}
 }
 
 // A ledger write error must never fail a push whose bytes already landed.
@@ -381,7 +434,7 @@ func TestFanartPush_Emby_AppendFallbackRecords(t *testing.T) {
 // behind the database's only connection.
 type blockingLedger struct{ err chan error }
 
-func (l blockingLedger) Record(ctx context.Context, _, _, _ string) error {
+func (l blockingLedger) Record(ctx context.Context, _, _, _, _ string) error {
 	<-ctx.Done()
 	l.err <- ctx.Err()
 	return ctx.Err()
@@ -398,7 +451,7 @@ func TestRecordFanartPush_LedgerWriteIsBounded(t *testing.T) {
 	f.p.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	done := make(chan struct{})
 	go func() {
-		f.p.recordFanartPush(context.Background(), f.a, f.conn, f.pid, []byte("x"))
+		f.p.recordFanartPush(context.Background(), f.a, f.conn, f.conn.URL, f.pid, []byte("x"))
 		close(done)
 	}()
 	select {
@@ -455,13 +508,13 @@ type orderingLedger struct {
 	settled  []bool // per write: had a full settle window passed since the push began?
 }
 
-func (l *orderingLedger) Record(ctx context.Context, conn, item, hash string) error {
+func (l *orderingLedger) Record(ctx context.Context, conn, serverURL, item, hash string) error {
 	_, statErr := os.Stat(l.victim)
 	l.mu.Lock()
 	l.restored = append(l.restored, statErr == nil)
 	l.settled = append(l.settled, time.Since(l.started) >= reassertSettleDelay)
 	l.mu.Unlock()
-	return l.inner.Record(ctx, conn, item, hash)
+	return l.inner.Record(ctx, conn, serverURL, item, hash)
 }
 
 // TestFanartPush_Emby_LedgerWrittenAfterRepair pins that the ledger write comes
@@ -509,7 +562,7 @@ func TestFanartPush_Emby_LedgerWrittenAfterRepair(t *testing.T) {
 			if !led.settled[0] {
 				t.Error("the ledger was written before the repair's settle window elapsed")
 			}
-			got, err := real.Hashes(context.Background(), f.pid.ConnectionID, f.pid.PlatformArtistID)
+			got, err := real.Hashes(context.Background(), f.pid.ConnectionID, f.conn.URL, f.pid.PlatformArtistID)
 			if err != nil {
 				t.Fatalf("reading ledger: %v", err)
 			}

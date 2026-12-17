@@ -17,6 +17,11 @@ var (
 	hashB = strings.Repeat("b", 64)
 )
 
+const (
+	urlA = "http://emby-a.example:8096"
+	urlB = "http://emby-b.example:8096"
+)
+
 // newTestLedger opens a real SQLite DB with foreign keys ON (so the cascade
 // test is meaningful) and returns the ledger plus two real connection ids.
 func newTestLedger(t *testing.T) (l *Ledger, connSvc *connection.Service, connA, connB string) {
@@ -48,7 +53,7 @@ func newTestLedger(t *testing.T) (l *Ledger, connSvc *connection.Service, connA,
 
 func mustHashes(t *testing.T, l *Ledger, conn, item string) []string {
 	t.Helper()
-	got, err := l.Hashes(context.Background(), conn, item)
+	got, err := l.Hashes(context.Background(), conn, urlA, item)
 	if err != nil {
 		t.Fatalf("Hashes(%s, %s): %v", conn, item, err)
 	}
@@ -68,14 +73,14 @@ func TestPushLedger_RecordsAndScopes(t *testing.T) {
 	}
 
 	for _, h := range []string{hashB, hashA, hashA} { // hashA twice: upsert
-		if err := l.Record(ctx, connA, "item1", h); err != nil {
+		if err := l.Record(ctx, connA, urlA, "item1", h); err != nil {
 			t.Fatalf("Record: %v", err)
 		}
 	}
-	if err := l.Record(ctx, connA, "item2", hashA); err != nil {
+	if err := l.Record(ctx, connA, urlA, "item2", hashA); err != nil {
 		t.Fatalf("Record item2: %v", err)
 	}
-	if err := l.Record(ctx, connB, "item1", hashB); err != nil {
+	if err := l.Record(ctx, connB, urlA, "item1", hashB); err != nil {
 		t.Fatalf("Record connB: %v", err)
 	}
 
@@ -106,11 +111,11 @@ func TestPushLedger_RecordKeepsFirstPushedAt(t *testing.T) {
 	ctx := context.Background()
 	l, _, connA, _ := newTestLedger(t)
 	if _, err := l.db.ExecContext(ctx, `INSERT INTO platform_fanart_pushes
-		(connection_id, platform_artist_id, content_hash, first_pushed_at, last_pushed_at)
-		VALUES (?, 'item1', ?, '2001-01-01T00:00:00.000Z', '2001-01-01T00:00:00.000Z')`, connA, hashA); err != nil {
+		(connection_id, server_url, platform_artist_id, content_hash, first_pushed_at, last_pushed_at)
+		VALUES (?, ?, 'item1', ?, '2001-01-01T00:00:00.000Z', '2001-01-01T00:00:00.000Z')`, connA, urlA, hashA); err != nil {
 		t.Fatalf("seeding old row: %v", err)
 	}
-	if err := l.Record(ctx, connA, "item1", hashA); err != nil {
+	if err := l.Record(ctx, connA, urlA, "item1", hashA); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 	var first, last string
@@ -145,7 +150,7 @@ func TestPushLedger_ValidatesInput(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := l.Record(ctx, tc.conn, tc.item, tc.hash); err == nil {
+			if err := l.Record(ctx, tc.conn, urlA, tc.item, tc.hash); err == nil {
 				t.Errorf("Record(%q, %q, %q) succeeded, want an error", tc.conn, tc.item, tc.hash)
 			}
 		})
@@ -153,10 +158,10 @@ func TestPushLedger_ValidatesInput(t *testing.T) {
 	if got := mustHashes(t, l, connA, "item1"); len(got) != 0 {
 		t.Errorf("rejected inputs still wrote rows: %v", got)
 	}
-	if _, err := l.Hashes(ctx, "", "item1"); err == nil {
+	if _, err := l.Hashes(ctx, "", urlA, "item1"); err == nil {
 		t.Error("Hashes with an empty connection id succeeded, want an error")
 	}
-	if _, err := l.Hashes(ctx, connA, ""); err == nil {
+	if _, err := l.Hashes(ctx, connA, urlA, ""); err == nil {
 		t.Error("Hashes with an empty platform artist id succeeded, want an error")
 	}
 }
@@ -165,7 +170,41 @@ func TestPushLedger_ValidatesInput(t *testing.T) {
 // a connection that does not exist is refused, not silently orphaned.
 func TestPushLedger_RecordFailsOnUnknownConnection(t *testing.T) {
 	l, _, _, _ := newTestLedger(t)
-	if err := l.Record(context.Background(), "no-such-connection", "item1", hashA); err == nil {
+	if err := l.Record(context.Background(), "no-such-connection", urlA, "item1", hashA); err == nil {
 		t.Error("Record for an unknown connection succeeded, want a foreign key error")
+	}
+}
+
+// TestPushLedger_ScopedToServerURL pins that provenance is per server: rows
+// recorded for one URL are invisible under another on the same connection and
+// item, each URL can hold the same hash independently, switching back to the
+// first URL returns its rows, and an empty URL is refused by both methods.
+func TestPushLedger_ScopedToServerURL(t *testing.T) {
+	ctx := context.Background()
+	l, _, connA, _ := newTestLedger(t)
+	if err := l.Record(ctx, connA, urlA, "item1", hashA); err != nil {
+		t.Fatalf("Record urlA: %v", err)
+	}
+	got, err := l.Hashes(ctx, connA, urlB, "item1")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("Hashes(urlB) = %v, %v; want nothing: urlA rows must not prove anything on urlB", got, err)
+	}
+	if err := l.Record(ctx, connA, urlB, "item1", hashA); err != nil {
+		t.Fatalf("Record urlB: %v", err)
+	}
+	if err := l.Record(ctx, connA, urlB, "item1", hashB); err != nil {
+		t.Fatalf("Record urlB second hash: %v", err)
+	}
+	if got, _ := l.Hashes(ctx, connA, urlB, "item1"); !reflect.DeepEqual(got, []string{hashA, hashB}) {
+		t.Errorf("urlB = %v, want both hashes", got)
+	}
+	if got, _ := l.Hashes(ctx, connA, urlA, "item1"); !reflect.DeepEqual(got, []string{hashA}) {
+		t.Errorf("back on urlA = %v, want only its own row (no bleed from urlB)", got)
+	}
+	if err := l.Record(ctx, connA, "", "item1", hashA); err == nil {
+		t.Error("Record with an empty server url succeeded, want an error")
+	}
+	if _, err := l.Hashes(ctx, connA, "", "item1"); err == nil {
+		t.Error("Hashes with an empty server url succeeded, want an error")
 	}
 }

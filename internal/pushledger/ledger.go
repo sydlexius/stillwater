@@ -7,8 +7,17 @@
 // safe direction, which is why a failed or skipped record never needs to fail a
 // push.
 //
-// Rows are keyed by (connection, platform artist item, content hash) and never
-// store an index, because indexes shift when a slot is deleted.
+// Rows are keyed by (connection, server URL, platform artist item, content hash)
+// and never store an index, because indexes shift when a slot is deleted.
+//
+// The server URL scopes provenance to one server. Editing a connection's URL
+// keeps its id, and platform item ids can repeat across servers, so a row
+// recorded against the old server must not count as proof on the new one. The
+// URL is compared EXACTLY as given, never normalized: a URL spelled differently
+// loses its proof, which is the safe side. The residual limit: a DIFFERENT
+// server later placed at the SAME URL is not detected here, so a consumer must
+// check live server identity before deleting anything. The URL is never put in
+// an error or log message, since a connection URL can embed credentials.
 package pushledger
 
 import (
@@ -36,10 +45,13 @@ func New(db *sql.DB) *Ledger {
 	return &Ledger{db: db}
 }
 
-// validate rejects an empty connection or platform artist id.
-func validate(connectionID, platformArtistID string) error {
+// validate rejects an empty connection id, server URL, or platform artist id.
+func validate(connectionID, serverURL, platformArtistID string) error {
 	if connectionID == "" {
 		return fmt.Errorf("connection id is required")
+	}
+	if serverURL == "" {
+		return fmt.Errorf("server url is required")
 	}
 	if platformArtistID == "" {
 		return fmt.Errorf("platform artist id is required")
@@ -48,11 +60,12 @@ func validate(connectionID, platformArtistID string) error {
 }
 
 // Record notes that the exact bytes with the given sha256 hex digest were pushed
-// to the platform item. It is an upsert: the first push sets first_pushed_at and
+// to the platform item on the server at serverURL (the connection's URL as
+// stored, compared exactly). It is an upsert: the first push sets first_pushed_at and
 // every later push of the same bytes only moves last_pushed_at forward, so
 // recording is idempotent.
-func (l *Ledger) Record(ctx context.Context, connectionID, platformArtistID, contentHash string) error {
-	if err := validate(connectionID, platformArtistID); err != nil {
+func (l *Ledger) Record(ctx context.Context, connectionID, serverURL, platformArtistID, contentHash string) error {
+	if err := validate(connectionID, serverURL, platformArtistID); err != nil {
 		return fmt.Errorf("recording fanart push: %w", err)
 	}
 	if !hashPattern.MatchString(contentHash) {
@@ -62,28 +75,28 @@ func (l *Ledger) Record(ctx context.Context, connectionID, platformArtistID, con
 	// The conflict branch deliberately leaves first_pushed_at untouched.
 	_, err := l.db.ExecContext(ctx, `
 		INSERT INTO platform_fanart_pushes
-			(connection_id, platform_artist_id, content_hash, first_pushed_at, last_pushed_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (connection_id, platform_artist_id, content_hash)
+			(connection_id, server_url, platform_artist_id, content_hash, first_pushed_at, last_pushed_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (connection_id, server_url, platform_artist_id, content_hash)
 		DO UPDATE SET last_pushed_at = excluded.last_pushed_at`,
-		connectionID, platformArtistID, contentHash, now, now)
+		connectionID, serverURL, platformArtistID, contentHash, now, now)
 	if err != nil {
 		return fmt.Errorf("recording fanart push: %w", err)
 	}
 	return nil
 }
 
-// Hashes returns every content hash recorded for the platform item, sorted. An
-// item with no rows (never pushed to, or relinked to a new item) returns an
-// empty slice and no error.
-func (l *Ledger) Hashes(ctx context.Context, connectionID, platformArtistID string) ([]string, error) {
-	if err := validate(connectionID, platformArtistID); err != nil {
+// Hashes returns every content hash recorded for the platform item on the server
+// at serverURL, sorted. An item with no rows (never pushed to, relinked to a new
+// item, or the connection's URL changed) returns an empty slice and no error.
+func (l *Ledger) Hashes(ctx context.Context, connectionID, serverURL, platformArtistID string) ([]string, error) {
+	if err := validate(connectionID, serverURL, platformArtistID); err != nil {
 		return nil, fmt.Errorf("reading fanart push hashes: %w", err)
 	}
 	rows, err := l.db.QueryContext(ctx, `
 		SELECT content_hash FROM platform_fanart_pushes
-		WHERE connection_id = ? AND platform_artist_id = ?
-		ORDER BY content_hash`, connectionID, platformArtistID)
+		WHERE connection_id = ? AND server_url = ? AND platform_artist_id = ?
+		ORDER BY content_hash`, connectionID, serverURL, platformArtistID)
 	if err != nil {
 		return nil, fmt.Errorf("reading fanart push hashes: %w", err)
 	}
