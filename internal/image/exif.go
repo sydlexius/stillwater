@@ -405,7 +405,11 @@ func stripAPP1Scan(data []byte) ([]byte, bool) {
 		// SOS: copy everything from here to end (compressed image data).
 		if markerType == jpegSOS {
 			_, _ = out.Write(data[pos:])
-			sawScan = len(data)-pos > 4
+			// Whole declared header plus at least one byte of scan data.
+			if pos+4 <= len(data) {
+				hdr := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+				sawScan = hdr >= 2 && pos+2+hdr < len(data)
+			}
 			break
 		}
 

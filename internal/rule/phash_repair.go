@@ -257,8 +257,9 @@ type PHashRemediateResult struct {
 	PlatformFailures []PHashPlatformFailure `json:"platform_failures,omitempty"`
 
 	// PlatformLeft lists media-server backdrops that look like a removed
-	// picture but were NOT deleted, because their content was not among that
-	// quarantined in this run. Not a failure: the safeguard working.
+	// picture but were NOT deleted, because their content could not be verified
+	// against the files quarantined in this run (a different picture, or a
+	// quarantined file that is missing or damaged). Not a failure: the safeguard working.
 	PlatformLeft []PHashPlatformLeft `json:"platform_left,omitempty"`
 
 	Outcomes []PHashSlotOutcome `json:"outcomes"`

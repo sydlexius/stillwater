@@ -100,7 +100,7 @@ func (f *CrossArtistBackdropCollisionFixer) Fix(ctx context.Context, a *artist.A
 	// A look-alike server copy that was left alone is not a failure, but the
 	// picture may still be there, so say so (count only).
 	if n := len(res.PlatformLeft); n > 0 {
-		msg += fmt.Sprintf(". %d similar picture(s) on media servers were left in place because their exact content was not part of this back-out", n)
+		msg += fmt.Sprintf(". %d similar picture(s) on media servers were left in place because their content could not be verified against the quarantined files", n)
 	}
 	f.logger.Info("cross-artist backdrop collision fix",
 		slog.String("artist_id", a.ID),

@@ -315,8 +315,13 @@ func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, pl
 	if len(doomed) == 0 {
 		return out, nil
 	}
-	before := len(doomed) // approved copies in the first listing
-	deleted := 0
+	// before is the number of approved copies in the latest listing and deleted
+	// the delete calls issued since it; confirmed is what earlier listings already
+	// proved removed. Each listing is judged against its own baseline, so a
+	// re-list neither inflates the count (an ignored delete is not a removal)
+	// nor discards removals made before it.
+	before := len(doomed)
+	deleted, confirmed := 0, 0
 	relisted := false
 	var delErr error
 	for len(doomed) > 0 { // descending: earlier deletes never shift a later index
@@ -342,6 +347,8 @@ func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, pl
 				break
 			}
 			doomed, out.Left = splitApproved(fresh, approved)
+			confirmed += min(deleted, max(before-len(doomed), 0))
+			before, deleted = len(doomed), 0
 			continue
 		}
 		if e := client.DeleteImageAtIndex(ctx, platformArtistID, "fanart", c.Index); e != nil {
@@ -360,11 +367,11 @@ func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, pl
 		return out, &opFailure{MsgDeleteUnverified, errors.Join(delErr, fmt.Errorf("verifying backdrop removal: %w", rErr))}
 	}
 	// Left comes from this last read, so a look-alike that arrived during the pass
-	// is reported. Removed can never exceed the delete calls this pass issued, so a
-	// re-list after an ignored DELETE cannot count it as a removal.
+	// is reported. Within each listing, Removed can never exceed the delete calls
+	// issued since it, so a re-list after an ignored delete cannot count it.
 	var remaining []serverBackdrop
 	remaining, out.Left = splitApproved(after, approved)
-	out.Removed = min(deleted, max(before-len(remaining), 0))
+	out.Removed = confirmed + min(deleted, max(before-len(remaining), 0))
 	if delErr != nil {
 		return out, delErr
 	}

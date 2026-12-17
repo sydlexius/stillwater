@@ -4192,8 +4192,10 @@ paths:
                     type: array
                     description: >-
                       Media-server backdrops that look like a removed picture
-                      but were NOT deleted, because their content was not that
-                      of a file quarantined in this run. A server backdrop is
+                      but were NOT deleted, because their content could not be
+                      verified against the files quarantined in this run. A
+                      copy is also listed when its quarantined file is
+                      missing or damaged. A server backdrop is
                       deleted only when it is perceptually similar to a removed
                       picture AND either its sha256 is that of a file this run
                       quarantined, or its content apart from Stillwater's

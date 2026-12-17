@@ -186,3 +186,30 @@ func TestContentDigestWithoutProvenance_XMPWithoutOrientationStillMatches(t *tes
 		})
 	}
 }
+
+// A JPEG that ends inside its SOS header (or right after it, with no scan data)
+// is truncated: no digest. The same file complete still has one.
+func TestContentDigestWithoutProvenance_CutInsideTheScanHeaderHasNoDigest(t *testing.T) {
+	jpg := makeImageBytes(t, "jpeg")
+	sos := bytes.Index(jpg, []byte{0xFF, jpegSOS})
+	if sos < 0 {
+		t.Fatal("precondition: fixture has no SOS marker")
+	}
+	hdrLen := int(binary.BigEndian.Uint16(jpg[sos+2 : sos+4]))
+	if hdrLen < 6 || sos+2+hdrLen >= len(jpg) {
+		t.Fatalf("precondition: want a scan header of 6+ bytes followed by scan data, got %d", hdrLen)
+	}
+	if _, _, err := ContentDigestWithoutProvenance(jpg); err != nil {
+		t.Fatalf("precondition: the complete file must have a digest: %v", err)
+	}
+	for name, cut := range map[string]int{
+		"marker and half the length": sos + 3,
+		"length but not the header":  sos + 4 + 2,
+		"header minus one byte":      sos + 1 + hdrLen,
+		"whole header, no scan data": sos + 2 + hdrLen,
+	} {
+		if d, _, err := ContentDigestWithoutProvenance(jpg[:cut]); err == nil || d != "" {
+			t.Errorf("%s: want an error and no digest, got %q, %v", name, d, err)
+		}
+	}
+}

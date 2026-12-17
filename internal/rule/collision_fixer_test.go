@@ -137,7 +137,7 @@ func TestCollisionFixer_Fix_PlatformLeftIsReported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fix returned error: %v", err)
 	}
-	if !strings.Contains(res.Message, "1 similar picture(s) on media servers were left in place") {
+	if !strings.Contains(res.Message, "1 similar picture(s) on media servers were left in place because their content could not be verified against the quarantined files") {
 		t.Errorf("message does not mention the left picture: %q", res.Message)
 	}
 	if strings.Contains(res.Message, "abc") || strings.Contains(res.Message, "c1") {

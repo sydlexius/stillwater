@@ -168,6 +168,8 @@ type shiftingFront struct {
 	gets       atomic.Int32
 	shifts     atomic.Int32
 	failGets   map[int32]bool // 1-based GET numbers answered 500
+	// onShift runs right after a shift, still before the pass's next request.
+	onShift func()
 	// afterDelete runs once, right after the first DELETE is served.
 	afterDelete func()
 	deleted     atomic.Bool
@@ -185,6 +187,9 @@ func (s *shiftingFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.peer.ServeHTTP(w, r)
 		if s.shiftAfter[n] && s.peer.OperatorDelete(0) {
 			s.shifts.Add(1)
+			if s.onShift != nil {
+				s.onShift()
+			}
 		}
 		return
 	}
@@ -219,6 +224,27 @@ func TestPlatformDelete_IndexShiftDeletesTheRightPictureAndSparesTheBystander(t 
 	r.holds(t, b2) // b0 went with the operator's delete; polluted went with ours; b2 survives
 	if res.Deleted != 1 || len(res.Failures) != 0 {
 		t.Errorf("result = %+v, want one confirmed delete and no failure", res)
+	}
+}
+
+// The operator removes slot 0 and the server gains another approved copy before
+// the first DELETE: the fresh listing starts a new baseline, so both deletes
+// that follow are counted.
+func TestPlatformDelete_RemovalsAfterAReListAreCounted(t *testing.T) {
+	polluted, b0, b2 := bandJPEG(t, 32), bandJPEG(t, 8), bandJPEG(t, 56)
+	assertDistinct(t, polluted, b0, b2)
+	r, sf := newShiftRig(t, func(p *publishtest.Peer) *shiftingFront {
+		return &shiftingFront{peer: p, shiftAfter: map[int32]bool{3: true}, onShift: func() { p.OperatorAdd(polluted) }}
+	}, b0, polluted, b2)
+
+	res := r.remove(t, polluted, approveOf(polluted))
+
+	if sf.shifts.Load() != 1 {
+		t.Fatalf("precondition: the peer's list must shift exactly once, shifted %d times", sf.shifts.Load())
+	}
+	r.holds(t, b2)
+	if res.Deleted != 2 || len(res.Failures) != 0 {
+		t.Errorf("result = %+v, want both removals counted and no failure", res)
 	}
 }
 
