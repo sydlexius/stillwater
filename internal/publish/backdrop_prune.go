@@ -1069,7 +1069,7 @@ func (p *Publisher) pruneOneArtist(ctx context.Context, a *artist.Artist, scope 
 			continue
 		}
 		before := result.BackdropsRemoved
-		p.pruneOneTarget(ctx, a, conn, pid, client, scope, opts, result)
+		p.pruneOneTarget(ctx, a, conn, pid, client, scope, opts, p.staleGate(ctx, a, pid, conn, scope, result), result)
 		if result.BackdropsRemoved > before {
 			wrote = append(wrote, pid)
 		}
@@ -1096,7 +1096,10 @@ func (p *Publisher) pruneOneArtist(ctx context.Context, a *artist.Artist, scope 
 // could otherwise interleave with. Re-entrancy: no caller of pruneOneArtist
 // (the prune handler, PrunePlatformBackdropsForArtist) holds the lock, and
 // nothing below takes it.
-func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, client backdropPruneClient, scope PlatformBackdropPruneScope, opts perceptualPruneOpts, result *PlatformBackdropPruneResult) {
+//
+// staleFor is the freshly loaded artist when the stale tier (#3175) is on and
+// the artist passed its artist-level checks; nil means the tier skips here.
+func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, client backdropPruneClient, scope PlatformBackdropPruneScope, opts perceptualPruneOpts, staleFor *artist.Artist, result *PlatformBackdropPruneResult) {
 	// Locked WITHOUT announcing a write. A dry run writes nothing, and a live
 	// run is announced by pruneOneArtist once it has finished: announcing at
 	// lock time dropped the cached finding even when a delete was refused, so
@@ -1119,6 +1122,11 @@ func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *
 	result.Examined = append(result.Examined, PlatformBackdropPruneTarget{
 		ConnectionID: pid.ConnectionID, Connection: conn.Name, PlatformArtistID: pid.PlatformArtistID, Backdrops: total,
 	})
+	// A scan error returned above, so the stale tier only ever sees a COMPLETE
+	// read: an error or partial read can never add a candidate.
+	if staleFor != nil {
+		redundant = p.planStaleTail(ctx, staleFor, conn, pid, scan, result)
+	}
 	if len(redundant) == 0 {
 		return
 	}
@@ -1152,6 +1160,11 @@ func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *
 	for i := range live { // already descending by Index
 		rb := live[i]
 		entry := &result.Plan[planBase+i]
+		// Validate already refuses a live stale run. If a caller got past it, a
+		// stale entry must still never reach DELETE: it keeps "planned".
+		if rb.Tier == PruneTierStale {
+			continue
+		}
 		// Re-verify immediately before deleting: a concurrent platform
 		// write between detection (hashing, above) and this delete could
 		// have replaced the index's content. Re-check BOTH the candidate

@@ -304,6 +304,10 @@ type Publisher struct {
 	// pushLedgerNilOnce makes the "ledger not wired" error log once, not per push.
 	pushLedger        FanartPushLedger
 	pushLedgerNilOnce sync.Once
+	// pushReader is the ledger's read side, for the stale-tail prune (#3175);
+	// staleLedgerNilOnce logs its "not wired" error once, not per target.
+	pushReader         FanartPushReader
+	staleLedgerNilOnce sync.Once
 	// ledgerWriteTimeout overrides defaultLedgerWriteTimeout when non-zero.
 	// Tests shrink it so an expiry is provable without a real multi-second wait.
 	ledgerWriteTimeout time.Duration
@@ -468,6 +472,10 @@ const defaultLedgerWriteTimeout = 5 * time.Second
 func (p *Publisher) SetFanartPushLedger(l FanartPushLedger) {
 	if p != nil {
 		p.pushLedger = l
+		// The same object serves the stale-tail prune's reads. Asserted here,
+		// once, so a ledger that cannot read leaves pushReader nil and the tier
+		// reports a failure instead of an empty answer.
+		p.pushReader, _ = l.(FanartPushReader)
 	}
 }
 
