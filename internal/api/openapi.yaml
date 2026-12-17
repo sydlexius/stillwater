@@ -4005,7 +4005,10 @@ paths:
         and then deletes the mirrored copy from every connected platform the
         artist is mapped to. The platform delete runs only AFTER the
         authoritative on-disk removal commits -- a fuzzy perceptual match never
-        authorizes a delete on its own. Quarantined bytes are retained so a
+        authorizes a delete on its own. Known limit: the platform delete finds
+        pictures by perceptual similarity, so it can also remove a lookalike on
+        the media server that a dry-run preview did not list (to be closed in
+        slice 2 of #2882). Quarantined bytes are retained so a
         false positive is fully recoverable via
         /reports/phash-mismatch/restore. Set dry_run to preview without
         mutating anything. Scope to one artist with artist_id, or set
@@ -4039,6 +4042,20 @@ paths:
                 dry_run:
                   type: boolean
                   description: Preview the outcomes without mutating anything.
+                expect:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    pattern: "^[0-9a-f]{64}$"
+                  description: >-
+                    Allow-list of content_sha256 values from a preview. When
+                    present, a slot is quarantined ONLY if its live on-disk
+                    sha256 is in this list; every other flagged slot is skipped
+                    with reason not_previewed and left on disk. Omit it for no
+                    constraint. An empty array and an explicit null are both
+                    rejected (400), never treated as "no constraint". Single-artist
+                    scope only: combining it with all_artists is rejected (400).
                 tolerance:
                   description: >-
                     Override the similarity cutoff. Omit (or 0) to use the
@@ -4123,10 +4140,61 @@ paths:
                             run), or "failed".
                         reason:
                           type: string
+                          description: >-
+                            Why a slot was skipped or failed. "not_previewed"
+                            means the slot's live content_sha256 was not in the
+                            request's expect list, so it was left on disk.
+                            "content_changed": the file was read and its
+                            content differs from what was verified. "read_failed":
+                            the staged file could not be re-read, so nothing is
+                            known about its content; it was put back untouched.
+                        content_sha256:
+                          type: string
+                          description: >-
+                            Lowercase hex sha256 of the slot's bytes as read
+                            from disk at re-verification. Send these values back
+                            as expect to commit exactly what was previewed.
+                  platform_deleted:
+                    type: integer
+                    description: >-
+                      Mirrored backdrops CONFIRMED removed from platforms: the
+                      matches that were there before the delete minus those
+                      still there on a re-read. A delete the server accepted but
+                      ignored counts 0. Zero when the re-read failed.
+                  platform_failures:
+                    type: array
+                    description: >-
+                      Platform steps that did not complete. The local removal
+                      still stands. Two cases, told apart by error: the delete
+                      on the media server failed, so the server may still hold
+                      the polluted picture; or the picture was deleted there,
+                      but the target needed to restore it could not be saved,
+                      so a later restore will not put it back on that server.
+                      There is one item per backdrop and connection (not
+                      deduplicated), each naming the artist and file. error is
+                      one of a small set of fixed messages, never raw platform
+                      text. connection_id is empty when the whole platform step
+                      failed.
+                    items:
+                      type: object
+                      properties:
+                        artist_id:
+                          type: string
+                          description: The artist the backdrop belongs to.
+                        file_name:
+                          type: string
+                          description: The backdrop's file name before the back-out.
+                        connection_id:
+                          type: string
+                        error:
+                          type: string
         "400":
           description: >-
             Invalid scope (neither artist_id nor all_artists, or both at once),
-            a malformed body, or a tolerance outside (0, 1].
+            a malformed body, a tolerance outside (0, 1], or an invalid expect
+            (null, empty array, a value that is not an array, an entry that is
+            not 64 lowercase hex characters, or expect combined with
+            all_artists).
           content:
             application/json:
               schema:
@@ -4356,7 +4424,8 @@ paths:
         index-free -- the recorded slot ordinal is stale by construction and is
         never used as a write target. Each entry lands in exactly one of three
         states: restored (bytes written back), already_present (a byte-identical
-        copy was already on disk, so the entry was consumed), or needs_review (a
+        copy was already on disk; a local-disk outcome, and the entry is
+        consumed only when the platform restore also succeeded), or needs_review (a
         surviving slot merely RESEMBLES the quarantined picture, so restoring was
         declined and the entry retained for a human to decide -- this is NOT
         success). Idempotent: an interrupted restore can be re-run. Singleton:
@@ -4396,7 +4465,9 @@ paths:
                     type: integer
                     description: >-
                       Entries whose byte-identical copy was already on disk, so
-                      nothing was written and the entry was consumed.
+                      nothing was written locally. A local-disk outcome only:
+                      the entry is consumed only when the platform restore also
+                      succeeded.
                   needs_review:
                     type: integer
                     description: >-
@@ -4407,7 +4478,42 @@ paths:
                     type: array
                     items:
                       type: string
-                    description: Per-entry error strings, if any.
+                    description: >-
+                      Per-entry error strings, if any.
+                  platform_restored:
+                    type: integer
+                    description: >-
+                      Backdrops re-uploaded to a platform by this restore.
+                  platform_already_present:
+                    type: integer
+                    description: >-
+                      Platform targets that already held a similar picture (a
+                      perceptual match, not necessarily identical), so nothing
+                      was uploaded.
+                  platform_failures:
+                    type: array
+                    description: >-
+                      Platform re-uploads that failed. The local restore still
+                      stands, but the quarantine entry is kept, so running the
+                      restore again retries the platform re-upload. There is
+                      one item per backdrop and connection (not deduplicated),
+                      each naming the artist and file. error is one of a small
+                      set of fixed messages, never raw platform text.
+                      connection_id is empty when the whole platform step
+                      failed.
+                    items:
+                      type: object
+                      properties:
+                        artist_id:
+                          type: string
+                          description: The artist the backdrop belongs to.
+                        file_name:
+                          type: string
+                          description: The quarantined backdrop's original file name.
+                        connection_id:
+                          type: string
+                        error:
+                          type: string
         "400":
           description: artist_id or op_id was missing, or the body was malformed.
           content:

@@ -29,6 +29,7 @@ package publish
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -176,9 +177,53 @@ func matchingBackdropIndices(ctx context.Context, client connection.BackdropRead
 	return matches, nil
 }
 
+// Fixed, client-safe failure texts. A platform error body is peer-controlled
+// text that can echo request headers (an API token), so no raw error string
+// ever reaches an API client: every failure is mapped to one of these
+// constants, chosen by the typed opFailure (never by matching text).
+const (
+	MsgConnectionLoad     = "the connection could not be loaded"
+	MsgConnectionNotReady = "the connection is disabled, unhealthy, or has image writes turned off"
+	MsgConnectionType     = "the connection type is not supported"
+	MsgDeleteFailed       = "the delete failed"
+	MsgDeleteIgnored      = "the server accepted the delete but the picture is still there"
+	MsgDeleteUnverified   = "the delete could not be verified"
+	MsgUploadFailed       = "the upload failed"
+	MsgUploadIgnored      = "the server accepted the upload but the picture is not there"
+	MsgUploadUnverified   = "the upload could not be verified"
+)
+
+// opFailure pairs a raw error (server logs only) with the fixed client-safe
+// message that describes it.
+type opFailure struct {
+	msg string
+	err error
+}
+
+func (e *opFailure) Error() string { return e.err.Error() }
+func (e *opFailure) Unwrap() error { return e.err }
+
+// failureMessage returns the client-safe text for err: the typed message when
+// err is an opFailure, else fallback.
+func failureMessage(err error, fallback string) string {
+	var of *opFailure
+	if errors.As(err, &of) {
+		return of.msg
+	}
+	return fallback
+}
+
 // deletePollutedBackdrops removes every backdrop on the item whose perceptual
 // hash is within tolerance of want, high-index-first, then re-reads the item
-// and CONFIRMS none survives. Returns the number deleted.
+// and CONFIRMS none survives.
+//
+// removed counts CONFIRMED removals only: matches before minus matches still
+// present after the re-read (never below 0), so a server that accepts a DELETE
+// and ignores it counts 0. It is computed after a mid-way DELETE error too, so
+// a genuine partial removal is counted; if the re-read itself fails nothing is
+// confirmed and removed is 0. accepted is separate and deliberately
+// conservative: true whenever at least one DELETE was accepted, because the
+// caller records a restore target on that, not on the count.
 //
 // No match is not a failure: it means the pollution is already gone from this
 // peer (never synced, or removed by a prior run), which makes the operation
@@ -190,29 +235,37 @@ func matchingBackdropIndices(ctx context.Context, client connection.BackdropRead
 // re-read: any surviving match is returned as an error, never swallowed as
 // success. The caller must treat the polluted backdrop as still live until this
 // returns nil.
-func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, platformArtistID string, want uint64, tolerance float64) (int, error) {
+func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, platformArtistID string, want uint64, tolerance float64) (removed int, accepted bool, err error) {
 	matches, err := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if len(matches) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
-	deleted := 0
+	var delErr error
 	for _, idx := range matches { // descending: earlier deletes never shift a later index
-		if delErr := client.DeleteImageAtIndex(ctx, platformArtistID, "fanart", idx); delErr != nil {
-			return deleted, fmt.Errorf("deleting backdrop %d: %w", idx, delErr)
+		if e := client.DeleteImageAtIndex(ctx, platformArtistID, "fanart", idx); e != nil {
+			delErr = fmt.Errorf("deleting backdrop %d: %w", idx, e)
+			break
 		}
-		deleted++
+		accepted = true
 	}
-	remaining, err := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
-	if err != nil {
-		return deleted, fmt.Errorf("verifying backdrop removal: %w", err)
+	if !accepted {
+		return 0, false, delErr
+	}
+	remaining, rErr := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
+	if rErr != nil {
+		return 0, true, &opFailure{MsgDeleteUnverified, errors.Join(delErr, fmt.Errorf("verifying backdrop removal: %w", rErr))}
+	}
+	removed = max(len(matches)-len(remaining), 0)
+	if delErr != nil {
+		return removed, true, delErr
 	}
 	if len(remaining) > 0 {
-		return deleted, fmt.Errorf("platform accepted %d delete(s) but %d matching backdrop(s) remain; the platform ignored the delete", deleted, len(remaining))
+		return removed, true, &opFailure{MsgDeleteIgnored, fmt.Errorf("%d matching backdrop(s) remain after the delete(s) were accepted; the platform ignored them", len(remaining))}
 	}
-	return deleted, nil
+	return removed, true, nil
 }
 
 // restoreBackdrop re-uploads data as a NEW backdrop on the item when no
@@ -271,10 +324,10 @@ func restoreBackdrop(ctx context.Context, client phashPlatformClient, platformAr
 	}
 	check, err := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
 	if err != nil {
-		return false, fmt.Errorf("verifying backdrop restore: %w", err)
+		return false, &opFailure{MsgUploadUnverified, fmt.Errorf("verifying backdrop restore: %w", err)}
 	}
 	if len(check) == 0 {
-		return false, fmt.Errorf("platform accepted the upload but no matching backdrop is present; the platform ignored the write")
+		return false, &opFailure{MsgUploadIgnored, errors.New("platform accepted the upload but no matching backdrop is present; the platform ignored the write")}
 	}
 	return true, nil
 }
@@ -603,9 +656,14 @@ func indexOfContentHash(hashes []string, want string) int {
 
 // PlatformBackdropOpFailure records one connection whose platform delete or
 // restore failed. The artist/op continues past it; the caller decides fatality.
+//
+// Err is the RAW error, for server logs only: it can echo a token the peer
+// reflected. Message is one of the fixed Msg* constants and is the only text
+// that may be shown to a client.
 type PlatformBackdropOpFailure struct {
 	ConnectionID string
 	Err          string
+	Message      string
 }
 
 // PlatformBackdropDeleteResult summarizes a per-artist platform delete pass.
@@ -649,38 +707,48 @@ func (p *Publisher) DeletePollutedBackdropOnPlatforms(ctx context.Context, artis
 	for _, pid := range platformIDs {
 		conn, connErr := p.connectionService.GetByID(ctx, pid.ConnectionID)
 		if connErr != nil {
-			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: pid.ConnectionID, Err: connErr.Error()})
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: pid.ConnectionID, Err: connErr.Error(), Message: MsgConnectionLoad})
 			continue
 		}
-		if !conn.Enabled || conn.Status != "ok" || !conn.GetFeatureImageWrite() {
-			continue
-		}
+		// No backdrop client (e.g. Lidarr): nothing mirrored, nothing to report.
+		// Checked before the health gate so it is not a failure on every run.
 		client := phashPlatformClientFactory(conn, p.logger)
 		if client == nil {
 			continue
 		}
+		// Not silent: the polluted picture is still on that server.
+		if !conn.Enabled || conn.Status != "ok" || !conn.GetFeatureImageWrite() {
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{
+				ConnectionID: pid.ConnectionID,
+				Err:          "connection not enabled, healthy, and image-write-enabled; backdrop not deleted",
+				Message:      MsgConnectionNotReady,
+			})
+			continue
+		}
 		unlock := p.lockPhashTarget(pid.ConnectionID, pid.PlatformArtistID)
-		deleted, delErr := deletePollutedBackdrops(ctx, client, pid.PlatformArtistID, want, tolerance)
+		removed, accepted, delErr := deletePollutedBackdrops(ctx, client, pid.PlatformArtistID, want, tolerance)
 		unlock()
-		// Record any SUCCESSFUL deletions BEFORE handling delErr: a partial
-		// multi-delete that removed slot A and then failed on slot B has really
-		// taken A off the platform, so A's target must be recorded to stay
-		// RESTORABLE. Dropping the target on a partial failure would strand the
-		// removed picture with nowhere for a restore to put it back.
-		if deleted > 0 {
-			result.Deleted += deleted
+		// Count only CONFIRMED removals, but record the restore target whenever
+		// at least one DELETE was ACCEPTED -- the conservative direction. A
+		// partial multi-delete that removed slot A and then failed on slot B has
+		// really taken A off the platform, and a server that accepted a delete
+		// but then could not be re-read may have removed it too; dropping the
+		// target there would strand the picture with nowhere for a restore to
+		// put it back. An extra target costs one idempotent no-op upload.
+		result.Deleted += removed
+		if accepted {
 			result.Targets = append(result.Targets, image.RepairPlatformTarget{
 				ConnectionID: pid.ConnectionID, PlatformArtistID: pid.PlatformArtistID,
 			})
-			p.logger.Info("phash platform delete removed polluted backdrop",
+			p.logger.Info("phash platform delete finished",
 				slog.String("artist_id", artistID), slog.String("connection", conn.Name),
-				slog.Int("deleted", deleted))
+				slog.Int("confirmed_removed", removed))
 		}
 		if delErr != nil {
-			p.logger.Error("phash platform delete failed",
-				slog.String("artist_id", artistID), slog.String("connection", conn.Name),
-				slog.String("error", delErr.Error()))
-			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: pid.ConnectionID, Err: delErr.Error()})
+			// Not logged here: the caller logs every failure once, with the raw
+			// error and the connection id.
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{
+				ConnectionID: pid.ConnectionID, Err: delErr.Error(), Message: failureMessage(delErr, MsgDeleteFailed)})
 			continue
 		}
 	}
@@ -718,28 +786,29 @@ func (p *Publisher) RestoreBackdropToPlatforms(ctx context.Context, targets []im
 	for _, t := range targets {
 		conn, connErr := p.connectionService.GetByID(ctx, t.ConnectionID)
 		if connErr != nil {
-			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: t.ConnectionID, Err: connErr.Error()})
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: t.ConnectionID, Err: connErr.Error(), Message: MsgConnectionLoad})
 			continue
 		}
 		if !conn.Enabled || conn.Status != "ok" || !conn.GetFeatureImageWrite() {
 			result.Failures = append(result.Failures, PlatformBackdropOpFailure{
 				ConnectionID: t.ConnectionID,
 				Err:          "connection not enabled, healthy, and image-write-enabled; cannot restore",
+				Message:      MsgConnectionNotReady,
 			})
 			continue
 		}
 		client := phashPlatformClientFactory(conn, p.logger)
 		if client == nil {
-			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: t.ConnectionID, Err: "unsupported connection type"})
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: t.ConnectionID, Err: "unsupported connection type", Message: MsgConnectionType})
 			continue
 		}
 		unlock := p.lockPhashTarget(t.ConnectionID, t.PlatformArtistID)
 		appended, rErr := restoreBackdrop(ctx, client, t.PlatformArtistID, data, tolerance)
 		unlock()
 		if rErr != nil {
-			p.logger.Error("phash platform restore failed",
-				slog.String("connection", conn.Name), slog.String("error", rErr.Error()))
-			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: t.ConnectionID, Err: rErr.Error()})
+			// Logged once by the caller (raw error plus connection id).
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{
+				ConnectionID: t.ConnectionID, Err: rErr.Error(), Message: failureMessage(rErr, MsgUploadFailed)})
 			continue
 		}
 		if appended {

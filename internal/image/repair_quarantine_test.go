@@ -2,6 +2,9 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -519,11 +522,12 @@ func TestSetRepairEntryPlatformTargets_EmptyTargetsIsANoOp(t *testing.T) {
 	}
 }
 
-// TestSetRepairEntryPlatformTargets_NoMatchingEntryIsNotAnError mirrors
-// ConsumeRepairEntry's idempotent posture: a retried delete may find the entry
-// already consumed, so recording targets against a stored name that no longer
-// exists is a benign no-op, never an error.
-func TestSetRepairEntryPlatformTargets_NoMatchingEntryIsNotAnError(t *testing.T) {
+// TestSetRepairEntryPlatformTargets_NoMatchingEntryIsAnError: the caller
+// records targets right after its own removal, so a missing entry means the
+// restore targets were NOT saved. Returning nil there made lost targets look
+// saved (it was once a benign no-op, mirroring ConsumeRepairEntry); the
+// manifest must stay untouched.
+func TestSetRepairEntryPlatformTargets_NoMatchingEntryIsAnError(t *testing.T) {
 	dir := t.TempDir()
 	src := quarantineFixture(t, dir, "fanart.jpg", "bytes")
 	if err := QuarantineImage(context.Background(), dir, "op-one", src, RepairEntry{SlotIndex: 0, FileName: "fanart.jpg"}); err != nil {
@@ -533,12 +537,27 @@ func TestSetRepairEntryPlatformTargets_NoMatchingEntryIsNotAnError(t *testing.T)
 	err := SetRepairEntryPlatformTargets(context.Background(), dir, "op-one",
 		RepairEntry{SlotIndex: 7, FileName: "nope.jpg"},
 		[]RepairPlatformTarget{{ConnectionID: "c", PlatformArtistID: "p"}})
-	if err != nil {
-		t.Errorf("a non-matching entry must be a no-op, got: %v", err)
+	if err == nil {
+		t.Error("a non-matching entry must be an error: the targets were not saved")
 	}
 	m, _ := ReadRepairManifest(context.Background(), dir, "op-one")
 	if m == nil || len(m.Entries) != 1 || len(m.Entries[0].PlatformTargets) != 0 {
 		t.Errorf("no entry should have been modified: %+v", m)
+	}
+}
+
+// TestSetRepairEntryPlatformTargets_MissingManifestIsAnError: no manifest for
+// the operation likewise means nothing was saved.
+func TestSetRepairEntryPlatformTargets_MissingManifestIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	if m, err := ReadRepairManifest(context.Background(), dir, "op-none"); err != nil || m != nil {
+		t.Fatalf("precondition: no manifest must exist, got %+v, %v", m, err)
+	}
+	err := SetRepairEntryPlatformTargets(context.Background(), dir, "op-none",
+		RepairEntry{SlotIndex: 0, FileName: "fanart.jpg"},
+		[]RepairPlatformTarget{{ConnectionID: "c", PlatformArtistID: "p"}})
+	if err == nil {
+		t.Error("a missing manifest must be an error: the targets were not saved")
 	}
 }
 
@@ -551,5 +570,23 @@ func TestSetRepairEntryPlatformTargets_RejectsATraversingOpID(t *testing.T) {
 		[]RepairPlatformTarget{{ConnectionID: "c", PlatformArtistID: "p"}})
 	if err == nil {
 		t.Fatal("a traversing op id must be rejected")
+	}
+}
+
+// TestQuarantineImageVerified_RefusesChangedSource: a swapped file is refused.
+func TestQuarantineImageVerified_RefusesChangedSource(t *testing.T) {
+	dir := t.TempDir()
+	src := quarantineFixture(t, dir, "fanart2.jpg", "verified-bytes")
+	sum := sha256.Sum256([]byte("verified-bytes"))
+	want := hex.EncodeToString(sum[:])
+	if err := os.WriteFile(src, []byte("swapped-bytes"), 0o644); err != nil { // swapped after verification
+		t.Fatal(err)
+	}
+	entry := RepairEntry{SlotIndex: 1, FileName: "fanart2.jpg"}
+	if err := QuarantineImageVerified(context.Background(), dir, "op-swap", src, entry, want); !errors.Is(err, ErrQuarantineSourceChanged) {
+		t.Fatalf("err = %v, want ErrQuarantineSourceChanged", err)
+	}
+	if m, _ := ReadRepairManifest(context.Background(), dir, "op-swap"); m != nil && len(m.Entries) != 0 {
+		t.Errorf("a refused quarantine must store nothing: %+v", m)
 	}
 }

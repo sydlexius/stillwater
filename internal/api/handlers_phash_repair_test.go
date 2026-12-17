@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -234,6 +235,82 @@ func TestPHashMismatchRemediate_Success(t *testing.T) {
 	r.bulkActionMu.Unlock()
 	if running {
 		t.Error("the singleton must be released after a successful back-out")
+	}
+}
+
+// TestPHashMismatchRemediate_ExpectValidation: an empty list must never degrade
+// to "no constraint", which would turn a confirm-what-you-previewed call into
+// delete-everything.
+func TestPHashMismatchRemediate_ExpectValidation(t *testing.T) {
+	t.Parallel()
+	good := strings.Repeat("a1", 32)
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"empty list", `{"artist_id":"art-a","expect":[]}`, "must not be empty"},
+		{"uppercase hex", `{"artist_id":"art-a","expect":["` + strings.ToUpper(good) + `"]}`, "64 lowercase hex"},
+		{"too short", `{"artist_id":"art-a","expect":["abc123"]}`, "64 lowercase hex"},
+		{"one bad entry among good ones", `{"artist_id":"art-a","expect":["` + good + `","zz"]}`, "64 lowercase hex"},
+		{"with all_artists", `{"all_artists":true,"expect":["` + good + `"]}`, "cannot be combined with all_artists"},
+		// An explicit null must not decode like an omitted field: that would
+		// silently drop the precondition on a destructive call.
+		{"null", `{"artist_id":"art-a","expect":null}`, "must not be null"},
+		{"null with all_artists", `{"all_artists":true,"expect":null}`, "must not be null"},
+		{"not an array", `{"artist_id":"art-a","expect":"` + good + `"}`, "array of sha256"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			called := false
+			r := newPHashRepairRouter(t, &pHashCapablePipeline{
+				stubPipeline: &stubPipeline{},
+				remediateFn: func(context.Context, rule.PHashMismatchScope, rule.PHashRemediateOpts) (rule.PHashRemediateResult, error) {
+					called = true
+					return rule.PHashRemediateResult{}, nil
+				},
+			})
+			req := httptest.NewRequestWithContext(adminContext(), http.MethodPost, "/api/v1/reports/phash-mismatch/remediate", strings.NewReader(tc.body))
+			w := httptest.NewRecorder()
+			r.handlePHashMismatchRemediate(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), tc.wantErr) {
+				t.Errorf("body should contain %q; got %s", tc.wantErr, w.Body.String())
+			}
+			if called {
+				t.Error("a rejected request must never reach the pipeline")
+			}
+		})
+	}
+}
+
+// TestPHashMismatchRemediate_ExpectPassedThrough: a valid list reaches the
+// pipeline as a de-duplicated set, and omitting it leaves the set nil (the
+// only "no constraint" state).
+func TestPHashMismatchRemediate_ExpectPassedThrough(t *testing.T) {
+	t.Parallel()
+	a, b := strings.Repeat("a1", 32), strings.Repeat("b2", 32)
+	for body, want := range map[string]map[string]struct{}{
+		`{"artist_id":"art-a"}`: nil,
+		`{"artist_id":"art-a","expect":["` + a + `","` + b + `","` + a + `"]}`: {a: {}, b: {}},
+	} {
+		var got map[string]struct{}
+		r := newPHashRepairRouter(t, &pHashCapablePipeline{
+			stubPipeline: &stubPipeline{},
+			remediateFn: func(_ context.Context, _ rule.PHashMismatchScope, opts rule.PHashRemediateOpts) (rule.PHashRemediateResult, error) {
+				got = opts.ExpectSHA256
+				return rule.PHashRemediateResult{}, nil
+			},
+		})
+		req := httptest.NewRequestWithContext(adminContext(), http.MethodPost, "/api/v1/reports/phash-mismatch/remediate", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		r.handlePHashMismatchRemediate(w, req)
+		if w.Code != http.StatusOK || !reflect.DeepEqual(got, want) {
+			t.Errorf("body %s: status = %d, ExpectSHA256 = %v, want 200 and %v", body, w.Code, got, want)
+		}
 	}
 }
 

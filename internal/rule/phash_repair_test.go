@@ -787,7 +787,7 @@ func TestReverifySlotPHash_RefusesAnEmptyFlaggedHash(t *testing.T) {
 	p, db := newPHashRepairPipeline(t)
 	dirA := seedPollutedLibrary(t, db)
 
-	ok, reason := p.reverifySlotPHash(context.Background(), filepath.Join(dirA, "fanart.jpg"), "")
+	ok, reason, _ := p.reverifySlotPHash(context.Background(), filepath.Join(dirA, "fanart.jpg"), "")
 	if ok {
 		t.Fatal("an empty flagged hash must never authorize a removal")
 	}
@@ -1973,9 +1973,8 @@ func TestRemediatePHashMismatches_WiresPlatformDelete(t *testing.T) {
 // TestRestorePHashQuarantine_WiresPlatformRestore exercises the platform-restore
 // wiring: a restore re-uploads the bytes to each recorded platform target. The
 // target's connection cannot be loaded, so the platform restore is a
-// per-connection failure -- non-fatal: the on-disk restore (here, recognizing
-// the byte-identical copy already present) still completes and the entry is
-// consumed.
+// per-connection failure -- non-fatal to the on-disk restore (here, recognizing
+// the byte-identical copy already present), but the entry is KEPT for a retry.
 func TestRestorePHashQuarantine_WiresPlatformRestore(t *testing.T) {
 	p, db, _, logBuf := newPHashRepairPipelineWithPublisherLogged(t)
 	dirA, _ := t.TempDir(), t.TempDir()
@@ -2003,18 +2002,17 @@ func TestRestorePHashQuarantine_WiresPlatformRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RestorePHashQuarantine: %v", err)
 	}
-	// The byte-identical copy was already on disk, so the entry is consumed as
-	// already-present; the platform failure does not change that outcome.
+	// The copy was already on disk, so the local outcome is already-present.
 	if res.AlreadyPresent != 1 || len(res.Failures) != 0 {
 		t.Fatalf("expected 1 already-present / 0 local failures, got %+v", res)
 	}
-	// The entry was consumed: the op is now empty.
+	// The platform re-upload failed, so the entry must be kept for a re-run.
 	m, err := image.ReadRepairManifest(context.Background(), dirA, "op-restore")
 	if err != nil {
 		t.Fatalf("ReadRepairManifest: %v", err)
 	}
-	if m != nil && len(m.Entries) != 0 {
-		t.Errorf("entry must be consumed after an already-present restore, got %+v", m)
+	if m == nil || len(m.Entries) != 1 {
+		t.Errorf("entry must be kept after a failed platform restore, got %+v", m)
 	}
 	// RestoreBackdropToPlatforms was ATTEMPTED for the recorded target, even
 	// though the local copy was already present. Without this the test is

@@ -272,7 +272,7 @@ func TestDeletePollutedBackdrops_RemovesMatchAndVerifiesGone(t *testing.T) {
 	f := &fakePhashClient{backdrops: [][]byte{b0, polluted, b2, polluted}}
 	want := phashOf(t, polluted)
 
-	deleted, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
+	deleted, _, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestDeletePollutedBackdrops_NoMatchIsIdempotentNoop(t *testing.T) {
 	assertDistinct(t, polluted, b0, b2)
 
 	f := &fakePhashClient{backdrops: [][]byte{b0, b2}}
-	deleted, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, polluted), testTolerance)
+	deleted, _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, polluted), testTolerance)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -332,7 +332,7 @@ func TestDeletePollutedBackdrops_VerifyCatchesSilentIgnore(t *testing.T) {
 	f := &fakePhashClient{backdrops: [][]byte{b0, polluted}, ignoreDeletes: true}
 	want := phashOf(t, polluted)
 
-	_, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
+	_, _, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
 	if err == nil {
 		t.Fatal("want error when the platform ignored the delete, got nil")
 	}
@@ -349,7 +349,7 @@ func TestDeletePollutedBackdrops_RejectsBadTolerance(t *testing.T) {
 	// un-remediated library. validPHashTolerance's math.IsNaN guard must reject
 	// it here before any platform IO.
 	for _, tol := range []float64{0, -0.1, 1.5, math.NaN()} {
-		if _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, bandJPEG(t, 32)), tol); err == nil {
+		if _, _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, bandJPEG(t, 32)), tol); err == nil {
 			t.Errorf("tolerance %v: want error, got nil", tol)
 		}
 	}

@@ -2,7 +2,10 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -284,6 +287,18 @@ func validateRepairEntry(entry RepairEntry) error {
 // unguarded read-modify-write on the shared manifest destroys. Different
 // operations, and different artists, proceed in parallel.
 func QuarantineImage(ctx context.Context, dir, opID, srcPath string, entry RepairEntry) error {
+	return QuarantineImageVerified(ctx, dir, opID, srcPath, entry, "")
+}
+
+// ErrQuarantineSourceChanged is returned when the source bytes no longer match
+// the digest the caller verified. Nothing was stored.
+var ErrQuarantineSourceChanged = errors.New("quarantine source changed since it was verified")
+
+// QuarantineImageVerified is QuarantineImage plus a content check: a non-empty
+// wantSHA256 (lowercase hex) must match the bytes read from srcPath, else
+// ErrQuarantineSourceChanged is returned before anything is stored. It closes
+// the window between a caller's verification read and this read.
+func QuarantineImageVerified(ctx context.Context, dir, opID, srcPath string, entry RepairEntry, wantSHA256 string) error {
 	opDir, err := repairOpDir(dir, opID)
 	if err != nil {
 		return err
@@ -316,6 +331,12 @@ func QuarantineImage(ctx context.Context, dir, opID, srcPath string, entry Repai
 		return fmt.Errorf("reading %s for quarantine: %w", filepath.Base(srcPath), err)
 	}
 
+	if wantSHA256 != "" {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != wantSHA256 {
+			return fmt.Errorf("%s: %w", filepath.Base(srcPath), ErrQuarantineSourceChanged)
+		}
+	}
 	entry.StoredName = repairStoredName(entry.SlotIndex, entry.FileName)
 	if entry.QuarantinedAt.IsZero() {
 		entry.QuarantinedAt = time.Now().UTC()
@@ -363,10 +384,10 @@ func QuarantineImage(ctx context.Context, dir, opID, srcPath string, entry Repai
 // mutator takes. Matching is by stored name (both sides through storedNameOf,
 // see ConsumeRepairEntry) so an entry with an empty StoredName cannot silently
 // match nothing. An empty targets slice is a no-op: there is nothing to record
-// and rewriting the manifest would only churn it. A caller for whom no entry
-// matches gets nil, not an error -- the same idempotent posture as
-// ConsumeRepairEntry, since a retried delete may legitimately find the entry
-// already consumed.
+// and rewriting the manifest would only churn it. A missing manifest or a
+// missing entry is an ERROR, unlike ConsumeRepairEntry's idempotent no-op: the
+// caller records targets right after its own removal, so the entry must exist,
+// and returning nil would make restore targets that were never saved look saved.
 func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry RepairEntry, targets []RepairPlatformTarget) error {
 	if _, err := repairOpDir(dir, opID); err != nil {
 		return err
@@ -382,8 +403,11 @@ func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry 
 	// Locked helper: this goroutine already holds the mutex and it is not
 	// reentrant. See readRepairManifestLocked.
 	m, err := readRepairManifestLocked(ctx, dir, opID)
-	if err != nil || m == nil {
+	if err != nil {
 		return err
+	}
+	if m == nil {
+		return fmt.Errorf("recording platform targets: no repair manifest for operation %q", opID)
 	}
 
 	// BOTH sides derived through storedNameOf: matching a derived name against
@@ -398,7 +422,7 @@ func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry 
 		}
 	}
 	if !found {
-		return nil
+		return fmt.Errorf("recording platform targets: no manifest entry %q in operation %q", stored, opID)
 	}
 	return writeRepairManifest(dir, opID, m)
 }

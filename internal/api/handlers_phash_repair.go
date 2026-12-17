@@ -15,7 +15,7 @@
 // Routes (both admin-only via requireForeignAdmin; snake_case JSON):
 //
 //	POST {basePath}/api/v1/reports/phash-mismatch/remediate
-//	     {artist_id?, all_artists, dry_run, tolerance}
+//	     {artist_id?, all_artists, dry_run, tolerance, expect?}
 //	POST {basePath}/api/v1/reports/phash-mismatch/restore
 //	     {artist_id, op_id}
 //
@@ -31,6 +31,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,6 +84,51 @@ type phashRemediateRequest struct {
 	// Tolerance overrides the similarity cutoff. Zero (omitted) selects the
 	// detector's default; a provided value must be in (0, 1].
 	Tolerance float64 `json:"tolerance"`
+	// Expect is the optional allow-list of file contents (lowercase hex sha256)
+	// the operator previewed, taken from content_sha256 on a dry run's
+	// outcomes. When present, a slot is removed only if its live content is in
+	// the list; others are skipped with reason "not_previewed". Omitted means
+	// no constraint. A present-but-empty list and an explicit null are both a
+	// 400, never "no constraint".
+	//
+	// Kept as raw JSON, not []string: a []string decodes null and an absent
+	// field to the same nil slice, so a client that sent null would silently
+	// lose the precondition on a destructive call. The raw bytes keep the two
+	// apart (an absent field leaves it empty; null arrives as the literal
+	// null).
+	Expect json.RawMessage `json:"expect"`
+}
+
+// validateExpect checks the allow-list at the API boundary and returns it as a
+// set for the pipeline, plus an error message (empty on success) for a 400. An
+// omitted field yields a nil set, which the pipeline reads as "no constraint";
+// an explicit null is a 400 (also with all_artists), and a list always yields a
+// non-nil, non-empty set.
+func validateExpect(raw json.RawMessage, allArtists bool) (map[string]struct{}, string) {
+	if len(raw) == 0 {
+		return nil, ""
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, "expect must not be null; omit it for no constraint"
+	}
+	var expect []string
+	if err := json.Unmarshal(raw, &expect); err != nil {
+		return nil, "expect must be an array of sha256 strings"
+	}
+	if allArtists {
+		return nil, "expect cannot be combined with all_artists"
+	}
+	if len(expect) == 0 {
+		return nil, "expect must not be empty; omit it for no constraint"
+	}
+	set := make(map[string]struct{}, len(expect))
+	for _, d := range expect {
+		if !sha256HexRe.MatchString(d) {
+			return nil, "expect entries must be 64 lowercase hex characters (sha256)"
+		}
+		set[d] = struct{}{}
+	}
+	return set, ""
 }
 
 // phashRestoreRequest is the POST body for the restore endpoint.
@@ -203,6 +249,12 @@ func (r *Router) handlePHashMismatchRemediate(w http.ResponseWriter, req *http.R
 		scope.Tolerance = body.Tolerance
 	}
 
+	expectSet, expectErr := validateExpect(body.Expect, body.AllArtists)
+	if expectErr != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": expectErr})
+		return
+	}
+
 	release, ok := r.claimPHashRepairSlot(w)
 	if !ok {
 		return
@@ -223,8 +275,9 @@ func (r *Router) handlePHashMismatchRemediate(w http.ResponseWriter, req *http.R
 	defer cancel()
 
 	result, err := remediator.RemediatePHashMismatches(ctx, scope, rule.PHashRemediateOpts{
-		AllArtists: body.AllArtists,
-		DryRun:     body.DryRun,
+		AllArtists:   body.AllArtists,
+		DryRun:       body.DryRun,
+		ExpectSHA256: expectSet,
 	})
 	if err != nil {
 		r.logger.Error("remediating phash mismatches", slog.String("error", err.Error()))

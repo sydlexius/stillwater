@@ -223,6 +223,10 @@ type Pipeline struct {
 	// components the pipeline constructs so they tag themselves once (#2787).
 	baseLogger *slog.Logger
 	now        func() time.Time // clock seam for quarantineStrandedTomb names; time.Now in production
+	// stageHook is a test seam, nil in production: the phash back-out calls it
+	// with a point ("before_quarantine", "before_rename", "after_rename") and a
+	// slot's path, so a test can change the file between two steps.
+	stageHook func(point, path string)
 
 	// writeGateMu guards writeGate. SetWriteGate is documented as
 	// idempotent and safe to call after construction ("replace"), so

@@ -2534,6 +2534,55 @@ func isQuarantinedOrphan(name string) bool {
 // optional "-<n>" collision counter, then one terminal extension.
 var orphanNameRE = regexp.MustCompile(`^.+` + regexp.QuoteMeta(orphanMarker) + `\d{8}T\d{6}\.\d{9}Z(-\d+)?\.[^.]+$`)
 
+// restoreLink and restoreRename are the two calls restoreTombNoReplace makes;
+// os.Link and img.RenameNoReplace in production. Tests swap them (never in
+// parallel) to race a writer or to simulate a filesystem without either.
+var (
+	restoreLink   = os.Link
+	restoreRename = img.RenameNoReplace
+)
+
+// restoreTombNoReplace puts a staged tomb back at origPath without ever
+// overwriting a file that is already there. occupied=true means origPath was
+// taken and the tomb was left in place (inert: discovery ignores its suffix).
+//
+// os.Link + os.Remove, NOT Lstat-then-os.Rename (same reasoning as
+// quarantineStrandedTomb and internal/image/fanart.go): Rename silently
+// overwrites, so a writer creating origPath between the Lstat and the rename
+// would lose its file. Link fails with EEXIST atomically. If the final unlink
+// of the tomb fails the file IS restored; the leftover tomb is inert (discovery
+// ignores its suffix), so that is only a warning.
+//
+// FALLBACK. Media libraries often sit on SMB or exFAT mounts, which cannot
+// hard-link. On ANY link error other than EEXIST (so no errno list to get
+// wrong) it tries img.RenameNoReplace, an ATOMIC no-replace rename. If that
+// also fails, nothing is overwritten and the tomb stays: the caller gets an
+// error carrying both causes. There is deliberately no Lstat-then-Rename path,
+// so no filesystem leaves a window in which a new file can be overwritten.
+func restoreTombNoReplace(origPath, tombPath string, logger *slog.Logger) (occupied bool, err error) {
+	filesystem.TraceFSWrite("Link(restore-tomb)", origPath, 0)
+	linkErr := restoreLink(tombPath, origPath)
+	switch {
+	case linkErr == nil:
+		if rmErr := os.Remove(tombPath); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) && logger != nil {
+			logger.Warn("restored a staged file but could not remove its leftover tomb",
+				"path", origPath, "tomb", tombPath, "error", rmErr)
+		}
+		return false, nil
+	case errors.Is(linkErr, fs.ErrExist):
+		return true, nil
+	}
+	renErr := restoreRename(tombPath, origPath)
+	switch {
+	case renErr == nil:
+		return false, nil
+	case errors.Is(renErr, fs.ErrExist):
+		return true, nil
+	}
+	return false, fmt.Errorf("could not be put back safely (tomb kept at %s): link: %w; no-replace rename: %w",
+		filepath.Base(tombPath), linkErr, renErr)
+}
+
 // quarantineStrandedTomb moves a regular file sitting at a tomb path aside
 // instead of deleting it, and is a no-op when nothing is there (#2956). It is
 // the rule-package twin of internal/image's quarantineStrandedTemp (#2460);
@@ -2803,18 +2852,14 @@ func (f *ImageDuplicateFixer) deleteDuplicateFanartWithRollback(ctx context.Cont
 	restoreStaged := func() []string {
 		var rollbackErrs []string
 		for _, s := range staged {
-			if _, statErr := os.Lstat(s.origPath); statErr == nil {
+			occupied, rbErr := restoreTombNoReplace(s.origPath, s.tombPath, f.logger)
+			if occupied {
 				f.logger.Error("refusing to restore a staged duplicate onto an occupied path",
 					"artist", a.Name, "path", s.origPath, "tomb", filepath.Base(s.tombPath))
 				rollbackErrs = append(rollbackErrs, fmt.Sprintf(
 					"restore %s: refused -- path is occupied (tomb left at %s)",
 					filepath.Base(s.origPath), filepath.Base(s.tombPath)))
-				continue
-			} else if !os.IsNotExist(statErr) {
-				rollbackErrs = append(rollbackErrs, fmt.Sprintf("restore %s: checking occupancy: %v", filepath.Base(s.origPath), statErr))
-				continue
-			}
-			if rbErr := os.Rename(s.tombPath, s.origPath); rbErr != nil {
+			} else if rbErr != nil {
 				rollbackErrs = append(rollbackErrs, fmt.Sprintf("restore %s: %v", filepath.Base(s.origPath), rbErr))
 			}
 		}

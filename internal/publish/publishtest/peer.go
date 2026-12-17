@@ -29,6 +29,7 @@ const AnyIndex = -1
 const (
 	DetailIndex    = -1 // the item-detail GET (count read)
 	UnmatchedIndex = -2 // a path the fake does not model (see ServeHTTP)
+	AppendIndex    = -3 // the unindexed POST .../Images/Backdrop, which appends
 )
 
 // Request is one entry of the request log: what Stillwater asked the peer
@@ -63,6 +64,9 @@ type fault struct {
 //     measurements on 4.9.5.0).
 //   - Jellyfin: every POST appends, whatever the index (#3135).
 //   - Both: DELETE at i removes slot i and renumbers the rest down.
+//   - Both: an UNINDEXED POST .../Images/Backdrop appends (the type endpoint
+//     the phash restore uses; the peer assigns the next ordinal). It never
+//     replaces and never answers the Emby past-the-end 500 quirk.
 //
 // Which of the two a Peer behaves as comes from
 // connection.SupportsIndexedBackdropReplace, the same predicate production
@@ -79,6 +83,7 @@ type Peer struct {
 	writes    int // successful POST and DELETE, so a pass that touches nothing is provable
 	deletes   int // successful DELETE alone, so a path that must never delete is provable (#3147)
 	staleLag  int // how many slots the reported count trails the real list
+	ignoring  int // DELETE calls still to answer 204 without removing anything (IgnoreDeletes)
 	faults    []fault
 	log       []Request
 }
@@ -96,6 +101,7 @@ func NewPeer(connType string, seed [][]byte) *Peer {
 var (
 	peerDetailPath   = regexp.MustCompile(`^/Users/[^/]+/Items/[^/]+$`)
 	peerBackdropPath = regexp.MustCompile(`^/Items/[^/]+/Images/Backdrop/(\d+)$`)
+	peerAppendPath   = regexp.MustCompile(`^/Items/[^/]+/Images/Backdrop$`)
 )
 
 // consumeFault reports whether a matching injected fault fires for this call,
@@ -129,11 +135,14 @@ func (p *Peer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := peerBackdropPath.FindStringSubmatch(r.URL.Path)
+	if r.Method == http.MethodPost && peerAppendPath.MatchString(r.URL.Path) {
+		status, mutated := p.handleBackdrop(w, r, AppendIndex)
+		p.log = append(p.log, Request{Method: r.Method, Index: AppendIndex, Status: status, Mutated: mutated, Path: r.URL.Path})
+		return
+	}
 	if m == nil {
-		// Logged but NOT modeled: an unindexed POST/DELETE .../Backdrop (which
-		// production sends, publisher.go ~1339) gets a 404 and changes nothing.
-		// The repo records the real unindexed POST as APPENDING
-		// (publisher.go ~1175-1177); the fake does not model that yet.
+		// Logged but NOT modeled: any other unindexed path (e.g. an unindexed
+		// DELETE) gets a 404 and changes nothing.
 		http.NotFound(w, r)
 		p.log = append(p.log, Request{Method: r.Method, Index: UnmatchedIndex, Status: http.StatusNotFound, Path: r.URL.Path})
 		return
@@ -173,8 +182,11 @@ func (p *Peer) handleBackdrop(w http.ResponseWriter, r *http.Request, idx int) (
 			return http.StatusBadRequest, false
 		}
 		p.writes++
-		past := !p.appendAll && idx > len(p.data)
-		if !p.appendAll && idx < len(p.data) {
+		// AppendIndex (unindexed POST) always appends, like Jellyfin's every
+		// POST, and never triggers the Emby past-the-end 500 quirk.
+		appendOnly := p.appendAll || idx == AppendIndex
+		past := !appendOnly && idx > len(p.data)
+		if !appendOnly && idx < len(p.data) {
 			p.data[idx] = b
 		} else {
 			p.data = append(p.data, b)
@@ -191,6 +203,11 @@ func (p *Peer) handleBackdrop(w http.ResponseWriter, r *http.Request, idx int) (
 		if idx >= len(p.data) {
 			http.NotFound(w, r)
 			return http.StatusNotFound, false
+		}
+		if p.ignoring > 0 {
+			p.ignoring--
+			w.WriteHeader(http.StatusNoContent) // accepted, but nothing changes
+			return http.StatusNoContent, false
 		}
 		p.writes++
 		p.deletes++
@@ -229,6 +246,14 @@ func (p *Peer) InjectFault(method string, index, times int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.faults = append(p.faults, fault{method: method, index: index, remaining: times})
+}
+
+// IgnoreDeletes makes the next `times` in-range DELETE calls answer 204 but change
+// nothing, the way a peer that silently drops a write does.
+func (p *Peer) IgnoreDeletes(times int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ignoring = times
 }
 
 // SetStaleCount makes the reported backdrop count trail the real list by lag
