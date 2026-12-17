@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"golang.org/x/text/unicode/norm"
@@ -2535,18 +2534,13 @@ func isQuarantinedOrphan(name string) bool {
 // optional "-<n>" collision counter, then one terminal extension.
 var orphanNameRE = regexp.MustCompile(`^.+` + regexp.QuoteMeta(orphanMarker) + `\d{8}T\d{6}\.\d{9}Z(-\d+)?\.[^.]+$`)
 
-// restoreLink is the link call restoreTombNoReplace makes; os.Link in
-// production. Tests swap it (never in parallel) to race a writer or to
-// simulate a filesystem without hard links.
-var restoreLink = os.Link
-
-// linkUnsupported reports whether err means the filesystem cannot hard-link,
-// as opposed to the link being refused for a reason specific to these paths.
-func linkUnsupported(err error) bool {
-	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOTSUP) ||
-		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS) ||
-		errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EMLINK)
-}
+// restoreLink and restoreRename are the two calls restoreTombNoReplace makes;
+// os.Link and img.RenameNoReplace in production. Tests swap them (never in
+// parallel) to race a writer or to simulate a filesystem without either.
+var (
+	restoreLink   = os.Link
+	restoreRename = img.RenameNoReplace
+)
 
 // restoreTombNoReplace puts a staged tomb back at origPath without ever
 // overwriting a file that is already there. occupied=true means origPath was
@@ -2560,9 +2554,11 @@ func linkUnsupported(err error) bool {
 // ignores its suffix), so that is only a warning.
 //
 // FALLBACK. Media libraries often sit on SMB or exFAT mounts, which cannot
-// hard-link; refusing to roll back there would leave the artwork missing. So an
-// unsupported link falls back to Lstat-then-Rename, and the small remaining
-// race is accepted ONLY on those filesystems.
+// hard-link. On ANY link error other than EEXIST (so no errno list to get
+// wrong) it tries img.RenameNoReplace, an ATOMIC no-replace rename. If that
+// also fails, nothing is overwritten and the tomb stays: the caller gets an
+// error carrying both causes. There is deliberately no Lstat-then-Rename path,
+// so no filesystem leaves a window in which a new file can be overwritten.
 func restoreTombNoReplace(origPath, tombPath string, logger *slog.Logger) (occupied bool, err error) {
 	filesystem.TraceFSWrite("Link(restore-tomb)", origPath, 0)
 	linkErr := restoreLink(tombPath, origPath)
@@ -2575,15 +2571,16 @@ func restoreTombNoReplace(origPath, tombPath string, logger *slog.Logger) (occup
 		return false, nil
 	case errors.Is(linkErr, fs.ErrExist):
 		return true, nil
-	case !linkUnsupported(linkErr):
-		return false, linkErr
 	}
-	if _, statErr := os.Lstat(origPath); statErr == nil {
+	renErr := restoreRename(tombPath, origPath)
+	switch {
+	case renErr == nil:
+		return false, nil
+	case errors.Is(renErr, fs.ErrExist):
 		return true, nil
-	} else if !errors.Is(statErr, fs.ErrNotExist) {
-		return false, fmt.Errorf("checking occupancy: %w", statErr)
 	}
-	return false, os.Rename(tombPath, origPath)
+	return false, fmt.Errorf("could not be put back safely (tomb kept at %s): link: %w; no-replace rename: %w",
+		filepath.Base(tombPath), linkErr, renErr)
 }
 
 // quarantineStrandedTomb moves a regular file sitting at a tomb path aside
