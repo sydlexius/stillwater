@@ -7,10 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sydlexius/stillwater/internal/artist"
 	"github.com/sydlexius/stillwater/internal/connection"
@@ -34,9 +38,18 @@ type ledgerFixture struct {
 
 func newLedgerFixture(t *testing.T, connType string, seed, local [][]byte) *ledgerFixture {
 	t.Helper()
-	ctx := context.Background()
 	peer := publishtest.NewPeer(connType, seed)
-	p, a := durabilityHarness(t, connType, peer, local)
+	return newLedgerFixtureServing(t, connType, peer, peer, local)
+}
+
+// newLedgerFixtureServing is newLedgerFixture with the HTTP handler in front of
+// the peer chosen by the caller (see appendingHandler).
+func newLedgerFixtureServing(t *testing.T, connType string, peer *publishtest.Peer, h http.Handler, local [][]byte) *ledgerFixture {
+	t.Helper()
+	ctx := context.Background()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	p, a := durabilityPublisher(t, connType, srv.URL, "k", "u1", "p1", local)
 	pids, err := p.artistService.GetPlatformIDs(ctx, a.ID)
 	if err != nil || len(pids) != 1 {
 		t.Fatalf("platform ids = %v, %v; want exactly one", pids, err)
@@ -307,5 +320,90 @@ func TestFanartPush_NilLedgerLogsOnceAndPushes(t *testing.T) {
 	holdsExactly(t, "after the pushes", f.peer, local)
 	if n := strings.Count(buf.String(), "fanart push ledger not wired"); n != 1 {
 		t.Errorf("not-wired error logged %d times, want exactly once", n)
+	}
+}
+
+// appendingHandler makes the peer honor the UNINDEXED backdrop POST that the
+// append fallback sends (publishtest.Peer answers it 404, by design). It
+// rewrites that POST to the next free index, which the peer treats as a clean
+// append, so the real client and the real peer state are still exercised.
+func appendingHandler(peer *publishtest.Peer) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Images/Backdrop") {
+			held, _ := peer.State()
+			r.URL.Path += "/" + strconv.Itoa(len(held))
+		}
+		peer.ServeHTTP(w, r)
+	})
+}
+
+// The append fallback (the previous primary cannot be matched) uploads without
+// an index. A landed append is recorded with the exact bytes sent; a failed one
+// is not.
+func TestFanartPush_Emby_AppendFallbackRecords(t *testing.T) {
+	op1, op2, mine := bandJPEG(t, 141), bandJPEG(t, 142), bandJPEG(t, 143)
+	for _, fault := range []bool{false, true} {
+		name := "landed"
+		if fault {
+			name = "failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			peer := publishtest.NewPeer(connection.TypeEmby, [][]byte{op1, op2})
+			f := newLedgerFixtureServing(t, connection.TypeEmby, peer, appendingHandler(peer), [][]byte{mine})
+			if fault {
+				peer.InjectFault("POST", 2, 1) // the append lands at index 2
+			}
+			f.p.SyncImageToPlatforms(context.Background(), f.a, "fanart")
+			held, _ := peer.State()
+			if !fault {
+				// PRECONDITION: only the operator images existed, so this was an append.
+				if len(held) != 3 || !bytes.Equal(held[2], mine) {
+					t.Fatalf("peer holds %d backdrops, want the 2 operator images plus the append", len(held))
+				}
+				equalLedger(t, f.recorded(t), []string{sha256Hex(held[len(held)-1])})
+				return
+			}
+			if len(held) != 2 {
+				t.Fatalf("precondition: failed append must not land, peer holds %d", len(held))
+			}
+			equalLedger(t, f.recorded(t), []string{})
+		})
+	}
+}
+
+// blockingLedger's Record waits for its context to end, like a write stuck
+// behind the database's only connection.
+type blockingLedger struct{ err chan error }
+
+func (l blockingLedger) Record(ctx context.Context, _, _, _ string) error {
+	<-ctx.Done()
+	l.err <- ctx.Err()
+	return ctx.Err()
+}
+
+// A stuck ledger write must be bounded: recordFanartPush gives up, logs it, and
+// leaves the push itself successful.
+func TestRecordFanartPush_LedgerWriteIsBounded(t *testing.T) {
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	l := blockingLedger{err: make(chan error, 1)}
+	f.p.SetFanartPushLedger(l)
+	f.p.ledgerWriteTimeout = 50 * time.Millisecond
+	var logs bytes.Buffer
+	f.p.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	done := make(chan struct{})
+	go func() {
+		f.p.recordFanartPush(context.Background(), f.a, f.conn, f.pid, []byte("x"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recordFanartPush did not return: the ledger write is unbounded")
+	}
+	if err := <-l.err; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("ledger ctx ended with %v, want DeadlineExceeded", err)
+	}
+	if !strings.Contains(logs.String(), "the push itself succeeded") {
+		t.Errorf("expiry not logged as a recording failure: %s", logs.String())
 	}
 }

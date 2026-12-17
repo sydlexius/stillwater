@@ -304,6 +304,9 @@ type Publisher struct {
 	// pushLedgerNilOnce makes the "ledger not wired" error log once, not per push.
 	pushLedger        FanartPushLedger
 	pushLedgerNilOnce sync.Once
+	// ledgerWriteTimeout overrides defaultLedgerWriteTimeout when non-zero.
+	// Tests shrink it so an expiry is provable without a real multi-second wait.
+	ledgerWriteTimeout time.Duration
 
 	// backdropWriteObserver, when set, is told about every write-intent lock
 	// of a backdrop target. See lockPhashTarget.
@@ -452,6 +455,11 @@ type FanartPushLedger interface {
 	Record(ctx context.Context, connectionID, platformArtistID, contentHash string) error
 }
 
+// defaultLedgerWriteTimeout bounds one synchronous ledger write. The write runs
+// while the caller holds the backdrop-target lock, and the database has a single
+// connection, so an unbounded wait would stall every other push to that item.
+const defaultLedgerWriteTimeout = 5 * time.Second
+
 // SetFanartPushLedger wires the push ledger. Set after construction, before the
 // first push. Leaving it unset is a wiring bug: recording then no-ops and logs
 // an error once (see recordFanartPush).
@@ -483,8 +491,16 @@ func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn
 		return
 	}
 	// WithoutCancel: the bytes already landed, so a caller that cancels now (an
-	// aborted request, a shutdown) must not lose the record of them.
-	if err := p.pushLedger.Record(context.WithoutCancel(ctx), pid.ConnectionID, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
+	// aborted request, a shutdown) must not lose the record of them. It also
+	// drops the caller's deadline, so WithTimeout puts a finite bound back; on
+	// expiry the write fails like any other recording error (logged below).
+	timeout := defaultLedgerWriteTimeout
+	if p.ledgerWriteTimeout > 0 {
+		timeout = p.ledgerWriteTimeout
+	}
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	if err := p.pushLedger.Record(wctx, pid.ConnectionID, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
 		p.logger.Warn("recording fanart push in the ledger; the push itself succeeded",
 			slog.String("connection", conn.Name), slog.String("platform_artist_id", pid.PlatformArtistID),
 			slog.String("artist_id", a.ID), slog.String("artist", artistDisplayName(a)),
@@ -1395,6 +1411,9 @@ func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, p
 			p.notifyPushFailure(pid.ConnectionID, conn.Name, classifyPushErr(uploadErr), a.ID, artistDisplayName(a), pushOpImageUpload, uploadErr)
 			return true, truncateWarning(fmt.Sprintf("%s (%s): image upload failed", conn.Name, conn.Type))
 		}
+		// The append landed (UploadImage returned nil), so record the exact
+		// bytes sent; a failed append returned above and records nothing.
+		p.recordFanartPush(ctx, a, conn, pid, data)
 		return true, ""
 	}
 }
