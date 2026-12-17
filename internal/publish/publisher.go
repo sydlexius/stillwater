@@ -455,7 +455,8 @@ type FanartPushLedger interface {
 	Record(ctx context.Context, connectionID, serverURL, platformArtistID, contentHash string) error
 }
 
-// defaultLedgerWriteTimeout bounds one synchronous ledger write. The writes run
+// defaultLedgerWriteTimeout bounds one direct ledger write, or a whole
+// flushFanartLedger of any number of rows. The writes run
 // when the push is finishing (after the post-push repair, see fanartLedgerBatch),
 // and the database has a single connection, so an unbounded wait would hold up
 // the push's return and every other caller queued behind that connection.
@@ -515,17 +516,39 @@ func (p *Publisher) noteFanartLanded(ctx context.Context, b *fanartLedgerBatch, 
 	b.landed = append(b.landed, landedFanart{artist: a, conn: conn, pid: pid, data: data, serverURL: serverURL})
 }
 
-// flushFanartLedger writes every queued row. recordFanartPush applies the Emby
-// gate, the detached bounded context, and the log-only error handling per row.
+// flushFanartLedger writes the queued rows under ONE shared deadline, so a busy
+// database delays the push by at most one ledger timeout however many rows are
+// queued. Once it passes, the remaining rows are skipped under ONE warning that
+// counts them (a missing row is the safe side); a plain error on one row does
+// not stop the rest. recordFanartRow applies the Emby gate and logs errors.
 func (p *Publisher) flushFanartLedger(ctx context.Context, b *fanartLedgerBatch) {
 	if p == nil || b == nil {
 		return
 	}
+	wctx, cancel := p.ledgerWriteContext(ctx)
+	defer cancel()
 	for i := range b.landed {
+		if wctx.Err() != nil {
+			p.logger.Warn("push ledger write deadline passed; the remaining rows were not recorded",
+				slog.Int("rows_not_recorded", len(b.landed)-i))
+			break
+		}
 		l := &b.landed[i] // by pointer: the struct is large enough that copying it per row is wasteful
-		p.recordFanartPush(ctx, l.artist, l.conn, l.serverURL, l.pid, l.data)
+		p.recordFanartRow(wctx, l.artist, l.conn, l.serverURL, l.pid, l.data)
 	}
 	b.landed = nil
+}
+
+// ledgerWriteContext returns the context for ledger writes. WithoutCancel: the
+// bytes already landed, so a caller that cancels now (an aborted request, a
+// shutdown) must not lose the record. It also drops the caller's deadline, so
+// WithTimeout puts a finite bound back.
+func (p *Publisher) ledgerWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := defaultLedgerWriteTimeout
+	if p.ledgerWriteTimeout > 0 {
+		timeout = p.ledgerWriteTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 // recordFanartPush notes in the push ledger that data, the EXACT bytes just
@@ -544,7 +567,18 @@ func (p *Publisher) flushFanartLedger(ctx context.Context, b *fanartLedgerBatch)
 // It never fails the push: the bytes already landed, and a missing row only
 // means the image is later treated as not Stillwater's, which is the safe side.
 func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn *connection.Connection, serverURL string, pid artist.PlatformID, data []byte) {
-	if p == nil || conn == nil || !connection.SupportsIndexedBackdropReplace(conn.Type) {
+	if p == nil {
+		return
+	}
+	wctx, cancel := p.ledgerWriteContext(ctx)
+	defer cancel()
+	p.recordFanartRow(wctx, a, conn, serverURL, pid, data)
+}
+
+// recordFanartRow is recordFanartPush's body, under the caller's bounded,
+// cancellation-detached context so a batch can share one deadline.
+func (p *Publisher) recordFanartRow(wctx context.Context, a *artist.Artist, conn *connection.Connection, serverURL string, pid artist.PlatformID, data []byte) {
+	if conn == nil || !connection.SupportsIndexedBackdropReplace(conn.Type) {
 		return
 	}
 	if p.pushLedger == nil {
@@ -553,16 +587,6 @@ func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn
 		})
 		return
 	}
-	// WithoutCancel: the bytes already landed, so a caller that cancels now (an
-	// aborted request, a shutdown) must not lose the record of them. It also
-	// drops the caller's deadline, so WithTimeout puts a finite bound back; on
-	// expiry the write fails like any other recording error (logged below).
-	timeout := defaultLedgerWriteTimeout
-	if p.ledgerWriteTimeout > 0 {
-		timeout = p.ledgerWriteTimeout
-	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
 	if err := p.pushLedger.Record(wctx, pid.ConnectionID, serverURL, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
 		p.logger.Warn("recording fanart push in the ledger; the push itself succeeded",
 			slog.String("connection", conn.Name), slog.String("platform_artist_id", pid.PlatformArtistID),

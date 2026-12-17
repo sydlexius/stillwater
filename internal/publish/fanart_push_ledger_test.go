@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -569,4 +570,85 @@ func TestFanartPush_Emby_LedgerWrittenAfterRepair(t *testing.T) {
 			equalLedger(t, got, f.peerHashes())
 		})
 	}
+}
+
+// countingBlockingLedger counts attempts, then blocks until its context ends.
+type countingBlockingLedger struct{ calls atomic.Int32 }
+
+func (l *countingBlockingLedger) Record(ctx context.Context, _, _, _, _ string) error {
+	l.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// queueRows queues n distinct landed uploads on a new batch.
+func (f *ledgerFixture) queueRows(n int) (b *fanartLedgerBatch) {
+	for b = new(fanartLedgerBatch); n > 0; n-- {
+		f.p.noteFanartLanded(context.Background(), b, f.a, f.conn, f.pid, []byte{byte(len(b.landed))})
+	}
+	return b
+}
+
+// One shared deadline bounds the whole flush: with every write stuck, one is
+// attempted and the rest are skipped under ONE warning that counts them.
+func TestFlushFanartLedger_OneSharedDeadline(t *testing.T) {
+	const rows, timeout = 5, 100 * time.Millisecond
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	l := &countingBlockingLedger{}
+	f.p.SetFanartPushLedger(l)
+	f.p.ledgerWriteTimeout = timeout
+	var logs bytes.Buffer
+	f.p.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	b := f.queueRows(rows)
+	start := time.Now()
+	f.p.flushFanartLedger(context.Background(), b)
+	elapsed := time.Since(start)
+	if n := l.calls.Load(); n != 1 { // per-row timeouts would attempt all five
+		t.Errorf("ledger write attempts = %d, want exactly 1", n)
+	}
+	if elapsed >= (rows-1)*timeout { // per-row timeouts take at least rows*timeout
+		t.Errorf("flush took %v, want one shared %v deadline", elapsed, timeout)
+	}
+	if n := strings.Count(logs.String(), "rows_not_recorded"); n != 1 || !strings.Contains(logs.String(), "rows_not_recorded=4") {
+		t.Errorf("want one summary warning with rows_not_recorded=4: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), f.conn.URL) {
+		t.Error("the server URL was logged")
+	}
+}
+
+// firstFailsLedger fails its first write and records the rest.
+type firstFailsLedger struct {
+	calls  int
+	hashes []string
+}
+
+func (l *firstFailsLedger) Record(_ context.Context, _, _, _, hash string) error {
+	l.calls++
+	if l.calls == 1 {
+		return errors.New("disk full")
+	}
+	l.hashes = append(l.hashes, hash)
+	return nil
+}
+
+// A plain error on one row must not stop the rows after it.
+func TestFlushFanartLedger_PlainErrorDoesNotStopLaterRows(t *testing.T) {
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	l := &firstFailsLedger{}
+	f.p.SetFanartPushLedger(l)
+	f.p.flushFanartLedger(context.Background(), f.queueRows(2))
+	if l.calls != 2 || !slices.Equal(l.hashes, []string{sha256Hex([]byte{1})}) {
+		t.Errorf("attempts = %d, recorded = %v; want 2 attempts and row 2 recorded", l.calls, l.hashes)
+	}
+}
+
+// The flush stays detached from the caller: a canceled context still records.
+func TestFlushFanartLedger_CanceledCallerStillRecords(t *testing.T) {
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	b := f.queueRows(2)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.p.flushFanartLedger(ctx, b)
+	equalLedger(t, f.recorded(t), hashesOf([]byte{0}, []byte{1}))
 }
