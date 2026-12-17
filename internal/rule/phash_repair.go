@@ -867,16 +867,15 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 	// restoreTomb renames a tomb back to its original path, refusing to
 	// overwrite anything already there.
 	restoreTomb := func(origPath, tombPath string) error {
-		if _, statErr := os.Lstat(origPath); statErr == nil {
+		occupied, rbErr := restoreTombNoReplace(origPath, tombPath, p.logger)
+		if occupied {
 			p.logger.Error("refusing to restore a staged backdrop onto an occupied path",
 				slog.String("op_id", opID), slog.String("artist", a.Name),
 				slog.String("path", origPath), slog.String("tomb", filepath.Base(tombPath)))
 			return fmt.Errorf("restore %s: refused -- path is occupied (tomb left at %s)",
 				filepath.Base(origPath), filepath.Base(tombPath))
-		} else if !os.IsNotExist(statErr) {
-			return fmt.Errorf("restore %s: checking occupancy: %w", filepath.Base(origPath), statErr)
 		}
-		if rbErr := os.Rename(tombPath, origPath); rbErr != nil {
+		if rbErr != nil {
 			return fmt.Errorf("restore %s: %w", filepath.Base(origPath), rbErr)
 		}
 		return nil
