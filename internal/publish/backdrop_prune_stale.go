@@ -16,10 +16,15 @@ package publish
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 
 	"github.com/sydlexius/stillwater/internal/artist"
+	"github.com/sydlexius/stillwater/internal/connection"
 	img "github.com/sydlexius/stillwater/internal/image"
+	"github.com/sydlexius/stillwater/internal/library"
 )
 
 // PruneTierStale marks a slot beyond the local count that the push ledger
@@ -43,8 +48,14 @@ const (
 	PruneSkipPartialMount = "partial_mount"
 	// PruneSkipSharedFilesystem: the library may be a shared filesystem, where
 	// Emby can bind library files to the item and an API delete could unlink a
-	// file on disk (#3151). Anything but a known "none" counts as shared.
+	// file on disk (#3151). "suspected", "confirmed" and any unrecognized value
+	// land here.
 	PruneSkipSharedFilesystem = "shared_filesystem"
+	// PruneSkipSharedFilesystemUnknown: the library's status is empty (not yet
+	// evaluated). Nothing in production writes "none" yet (only "suspected"; the
+	// default is empty), so today every normal library lands here. Fails closed,
+	// with its own reason so "unknown" never reads as "shared".
+	PruneSkipSharedFilesystemUnknown = "shared_filesystem_unknown"
 )
 
 // localSlot is the sha256 of one local fanart file, in push order (slot i is
@@ -148,6 +159,128 @@ func detectStaleTail(in staleTailInput) staleTailResult {
 	return res
 }
 
+// FanartPushReader reads back what FanartPushLedger recorded. *pushledger.Ledger
+// implements both; it is a separate interface so the write side's existing
+// fakes need not grow a method. SetFanartPushLedger picks it up.
+type FanartPushReader interface {
+	Hashes(ctx context.Context, connectionID, serverURL, platformArtistID string) ([]string, error)
+}
+
+// staleGate returns the freshly loaded artist when the stale tier should run on
+// this target, or nil. Why it did not is recorded in result: Skipped for a
+// policy decision, Failures for an error. The artist-level checks repeat for
+// each Emby target (a few cheap reads); addPruneSkip keeps their skips from
+// being listed once per target.
+func (p *Publisher) staleGate(ctx context.Context, a *artist.Artist, pid artist.PlatformID, conn *connection.Connection, scope PlatformBackdropPruneScope, result *PlatformBackdropPruneResult) *artist.Artist {
+	if !scope.StaleTail {
+		return nil
+	}
+	if !connection.SupportsIndexedBackdropReplace(conn.Type) {
+		addPruneSkip(result, a.ID, pid.ConnectionID, PruneSkipFullResyncPlatform)
+		return nil
+	}
+	fresh, err := p.staleArtistChecks(ctx, a)
+	if err != nil {
+		recordStaleDecline(p, result, a.ID, "", err)
+		return nil
+	}
+	return fresh
+}
+
+// recordStaleDecline files a *pruneSkipError under Skipped and any other error
+// under Failures. connID is "" for an artist-wide decision.
+func recordStaleDecline(p *Publisher, result *PlatformBackdropPruneResult, artistID, connID string, err error) {
+	var skip *pruneSkipError
+	if errors.As(err, &skip) {
+		addPruneSkip(result, artistID, connID, skip.reason)
+		p.logger.Debug("platform backdrop prune: stale tier skipped",
+			slog.String("artist_id", artistID), slog.String("reason", skip.reason))
+		return
+	}
+	// The artist-level checks repeat for every Emby target, so the same failure
+	// would otherwise be listed once per target.
+	f := PlatformBackdropPruneFailure{ArtistID: artistID, ConnectionID: connID, Err: err.Error()}
+	if !slices.Contains(result.Failures, f) {
+		result.Failures = append(result.Failures, f)
+	}
+	p.logger.Warn("platform backdrop prune: stale tier failed",
+		slog.String("artist_id", artistID), slog.String("connection_id", connID), slog.String("error", err.Error()))
+}
+
+// addPruneSkip records a policy skip once: the perceptual tier may already have
+// recorded the same artist-level reason (a locked artist).
+func addPruneSkip(result *PlatformBackdropPruneResult, artistID, connID, reason string) {
+	sk := PlatformBackdropPruneSkip{ArtistID: artistID, ConnectionID: connID, Reason: reason}
+	for _, have := range result.Skipped {
+		if have == sk {
+			return
+		}
+	}
+	result.Skipped = append(result.Skipped, sk)
+}
+
+// reloadForStale reloads the artist and applies the checks that need only the
+// artist row: a wired lookup, a found artist, not locked, and a library path.
+// A *pruneSkipError declines by policy; any other error is a failure. A doubt
+// is never a "yes".
+func (p *Publisher) reloadForStale(ctx context.Context, artistID string) (*artist.Artist, error) {
+	if p.artistGetter == nil {
+		return nil, errors.New("stale tier skipped: artist lookup not wired")
+	}
+	fresh, err := p.artistGetter.GetByID(ctx, artistID, artist.HydrateOpts{})
+	if err != nil {
+		return nil, fmt.Errorf("stale tier skipped: reloading artist: %w", err)
+	}
+	if fresh == nil {
+		return nil, errors.New("stale tier skipped: artist not found")
+	}
+	if fresh.Locked {
+		return nil, &pruneSkipError{PruneSkipLockedArtist, "stale tier skipped: artist is locked"}
+	}
+	// An artist with no path has no library folder to check or read. This is
+	// answered first: the library lookup of an empty path says nothing.
+	if fresh.Path == "" {
+		return nil, &pruneSkipError{PruneSkipNoLocalFolder, "stale tier skipped: artist has no library folder"}
+	}
+	return fresh, nil
+}
+
+// staleArtistChecks reloads the artist and applies the checks that need no
+// platform or local read, including the library lookup. It runs before the
+// target lock, so the lookup can wait there without blocking a writer;
+// planStaleTail calls reloadForStale again under the lock before planning.
+// S3 must re-check the lock before each delete, since a run can outlast it.
+func (p *Publisher) staleArtistChecks(ctx context.Context, a *artist.Artist) (*artist.Artist, error) {
+	fresh, err := p.reloadForStale(ctx, a.ID)
+	if err != nil {
+		return nil, err
+	}
+	// Shared filesystem: Emby can bind library files to the item, and an API
+	// delete there can unlink a file on disk (#3151). Not being able to look is
+	// a FAILURE; looking and not finding a definite "none" is a skip. An empty
+	// status means "not yet evaluated" (library.Library.SharedFSStatus), so it
+	// is unknown, not safe. (Library.IsSharedFS and the duplicate rule treat it
+	// as not shared; this tier is stricter on purpose because it deletes.)
+	if p.libraryService == nil {
+		return nil, errors.New("stale tier skipped: library lookup not wired")
+	}
+	lib, err := p.libraryService.FindForArtistPath(ctx, fresh.Path)
+	if err != nil {
+		return nil, fmt.Errorf("stale tier skipped: looking up the artist's library: %w", err)
+	}
+	if lib == nil {
+		return nil, errors.New("stale tier skipped: no library owns the artist's folder")
+	}
+	switch lib.SharedFSStatus {
+	case library.SharedFSNone:
+	case "":
+		return nil, &pruneSkipError{PruneSkipSharedFilesystemUnknown, "stale tier skipped: library's shared-filesystem status is unknown"}
+	default:
+		return nil, &pruneSkipError{PruneSkipSharedFilesystem, "stale tier skipped: library is, or may be, a shared filesystem"}
+	}
+	return fresh, nil
+}
+
 // staleFanartNames returns the active profile's primary fanart name (the
 // naming the push uses, so slot order matches) and the names treated as local:
 // the profile's plus the built-in defaults (not names only an inactive profile
@@ -181,10 +314,10 @@ var discoverNamedFanart = img.DiscoverFanart
 // make a read fail with a stalled-mount refusal; nothing else assigns it.
 var hashLocalFanart = img.HashFile
 
-// readStaleLocal reads the artist's local fanart for one target. Not called by
-// the prune engine yet; the next slice of #3175 connects it. The contract: it
-// runs inside pruneOneTarget, under the target lock and after the platform
-// scan, so a file that lands while the target waits is part of what is judged.
+// readStaleLocal reads the artist's local fanart for one target. It runs inside
+// pruneOneTarget (via planStaleTail), under the target lock and after the
+// platform scan, so a file that lands while the target waits is part of what is
+// judged.
 // It returns the push-order slots and the hashes of fanart under the active
 // profile's names and the built-in defaults (not extrafanart/, and not names
 // only an inactive profile uses), or a
@@ -277,4 +410,71 @@ func hexTo32(h string) (sum [32]byte, ok bool) {
 	}
 	copy(sum[:], b)
 	return sum, true
+}
+
+// planStaleTail adds the stale tier's candidates to the target's existing
+// (exact and perceptual) plan and returns the union, descending by index. It
+// runs under the target lock and reloads the artist first, so a lock set while
+// the target waited still holds. Any decline returns the existing plan
+// unchanged, so the tier can only add entries on a fully successful read.
+func (p *Publisher) planStaleTail(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, scan backdropScan, result *PlatformBackdropPruneResult) []redundantBackdrop {
+	decline := func(err error) []redundantBackdrop {
+		recordStaleDecline(p, result, a.ID, pid.ConnectionID, err)
+		return scan.redundant
+	}
+	// Re-check the artist under the target lock. A locked artist is recorded
+	// artist-wide, exactly as staleGate records it (empty connection id, once).
+	fresh, err := p.reloadForStale(ctx, a.ID)
+	if err != nil {
+		var skip *pruneSkipError
+		if errors.As(err, &skip) && skip.reason == PruneSkipLockedArtist {
+			recordStaleDecline(p, result, a.ID, "", err)
+			return scan.redundant
+		}
+		return decline(err)
+	}
+	a = fresh
+	// A missing ledger is a wiring bug, reported as a failure so it can never
+	// pass for a clean "no tail" answer.
+	if p.pushReader == nil {
+		p.staleLedgerNilOnce.Do(func() {
+			p.logger.Error("fanart push ledger not wired; the stale tier cannot prove provenance")
+		})
+		return decline(errors.New("stale tier: push ledger not wired"))
+	}
+	slots, anyLocal, noTail, err := p.readStaleLocal(ctx, a, scan.total)
+	if err != nil {
+		return decline(err)
+	}
+	if noTail {
+		return scan.redundant
+	}
+	// The ledger is keyed by the server URL the bytes were pushed to: look up
+	// with the connection's CURRENT url, exactly as the push recorded it. After a
+	// URL edit this finds nothing, which is the safe side.
+	//
+	// S3 (live deletes) MUST add a live server-identity check before any delete:
+	// a different server placed at the SAME URL is not detected by the ledger.
+	hexes, err := p.pushReader.Hashes(ctx, pid.ConnectionID, conn.URL, pid.PlatformArtistID)
+	if err != nil {
+		return decline(fmt.Errorf("stale tier: reading the push ledger: %w", err))
+	}
+	pushed := make(map[[32]byte]bool, len(hexes))
+	for _, h := range hexes {
+		if sum, ok := hexTo32(h); ok { // a malformed row proves nothing
+			pushed[sum] = true
+		}
+	}
+	res := detectStaleTail(staleTailInput{platform: scan.hashes, local: slots, anyLocal: anyLocal, pushed: pushed, existing: scan.redundant})
+	if !res.converged {
+		addPruneSkip(result, a.ID, pid.ConnectionID, PruneSkipNotConverged)
+		return scan.redundant
+	}
+	// S3: a perceptual run followed by a stale run (separate runs) can delete
+	// both copies a single combined plan would have kept one of. Live deletes
+	// must not let two runs reach that end state.
+	result.StaleUnproven += res.unproven
+	out := append(append([]redundantBackdrop(nil), res.kept...), res.candidates...)
+	sortRedundantDescending(out)
+	return out
 }
