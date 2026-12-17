@@ -126,6 +126,9 @@ func TestPushLedger_RecordKeepsFirstPushedAt(t *testing.T) {
 	}
 }
 
+// TestPushLedger_ValidatesInput pins that Record refuses empty ids and any hash
+// that is not 64 lowercase hex characters, writing no row for a rejected call,
+// and that Hashes refuses empty ids.
 func TestPushLedger_ValidatesInput(t *testing.T) {
 	ctx := context.Background()
 	l, _, connA, _ := newTestLedger(t)

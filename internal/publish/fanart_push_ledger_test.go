@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -113,6 +115,8 @@ func equalLedger(t *testing.T, got, want []string) {
 	}
 }
 
+// TestFanartPush_Emby_RecordsLandedHashes pins the happy path: after a clean
+// five-image Emby push, the ledger holds exactly the hashes of what the peer holds.
 func TestFanartPush_Emby_RecordsLandedHashes(t *testing.T) {
 	local := [][]byte{bandJPEG(t, 61), bandJPEG(t, 62), bandJPEG(t, 63), bandJPEG(t, 64), bandJPEG(t, 65)}
 	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
@@ -253,6 +257,8 @@ func (u cancelAfterUpload) UploadImageAtIndex(ctx context.Context, id, typ strin
 	return err
 }
 
+// TestFanartPush_Emby_CancelAfterUploadStillRecords pins that a caller context
+// canceled right after the peer accepted the bytes does not lose their ledger row.
 func TestFanartPush_Emby_CancelAfterUploadStillRecords(t *testing.T) {
 	data := bandJPEG(t, 131)
 	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
@@ -405,5 +411,109 @@ func TestRecordFanartPush_LedgerWriteIsBounded(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "the push itself succeeded") {
 		t.Errorf("expiry not logged as a recording failure: %s", logs.String())
+	}
+}
+
+// deleteAfterPost wraps the peer and removes the local victim file right after
+// the peer answers an upload, the way Emby deletes the operator's library file
+// during a push (#2698). The removal happens before the response is sent, so it
+// is always done by the time the client sees the upload succeed. victim is set
+// after the fixture exists (it lives in the artist's temp directory), so it is
+// guarded for the server goroutine that reads it.
+type deleteAfterPost struct {
+	peer *publishtest.Peer
+	mu   sync.Mutex
+	path string
+}
+
+func (d *deleteAfterPost) setVictim(path string) {
+	d.mu.Lock()
+	d.path = path
+	d.mu.Unlock()
+}
+
+func (d *deleteAfterPost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.peer.ServeHTTP(w, r)
+	if r.Method == http.MethodPost {
+		d.mu.Lock()
+		path := d.path
+		d.mu.Unlock()
+		_ = os.Remove(path)
+	}
+}
+
+// orderingLedger wraps the real ledger and, at the moment of each write, notes
+// whether the post-push repair has finished: the deleted local file is back on
+// disk (pass 1 restored it) and the settle window has elapsed (pass 2 ran).
+type orderingLedger struct {
+	inner   FanartPushLedger
+	victim  string
+	started time.Time
+
+	mu       sync.Mutex
+	restored []bool // per write: was the victim file present again?
+	settled  []bool // per write: had a full settle window passed since the push began?
+}
+
+func (l *orderingLedger) Record(ctx context.Context, conn, item, hash string) error {
+	_, statErr := os.Stat(l.victim)
+	l.mu.Lock()
+	l.restored = append(l.restored, statErr == nil)
+	l.settled = append(l.settled, time.Since(l.started) >= reassertSettleDelay)
+	l.mu.Unlock()
+	return l.inner.Record(ctx, conn, item, hash)
+}
+
+// TestFanartPush_Emby_LedgerWrittenAfterRepair pins that the ledger write comes
+// AFTER the post-push repair on both push paths. The peer deletes the local
+// image during the upload; every ledger write must then see the file already
+// restored and the settle window already elapsed. A write placed before the
+// repair lengthens the window in which the repair can overwrite an operator's
+// fresh crop.
+func TestFanartPush_Emby_LedgerWrittenAfterRepair(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*Publisher, *artist.Artist)
+	}{
+		{"full set", func(p *Publisher, a *artist.Artist) { p.SyncAllFanartToPlatforms(context.Background(), a) }},
+		{"single image", func(p *Publisher, a *artist.Artist) { p.SyncImageToPlatforms(context.Background(), a, "fanart") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := [][]byte{bandJPEG(t, 151)}
+			peer := publishtest.NewPeer(connection.TypeEmby, nil)
+			h := &deleteAfterPost{peer: peer}
+			f := newLedgerFixtureServing(t, connection.TypeEmby, peer, h, local)
+			victim := filepath.Join(f.a.Path, "fanart.jpg")
+			if got, err := os.ReadFile(victim); err != nil || !bytes.Equal(got, local[0]) {
+				t.Fatalf("precondition: the local image must exist before the push: %v", err)
+			}
+			h.setVictim(victim)
+			real := f.p.pushLedger.(*pushledger.Ledger)
+			led := &orderingLedger{inner: real, victim: victim, started: time.Now()}
+			f.p.SetFanartPushLedger(led)
+
+			tc.run(f.p, f.a)
+
+			// PRECONDITION: the peer really deleted the file and the repair put it back.
+			if got, err := os.ReadFile(victim); err != nil || !bytes.Equal(got, local[0]) {
+				t.Fatalf("precondition: the repair must have restored the deleted image: %v", err)
+			}
+			led.mu.Lock()
+			defer led.mu.Unlock()
+			if len(led.restored) != 1 {
+				t.Fatalf("ledger writes = %d, want 1", len(led.restored))
+			}
+			if !led.restored[0] {
+				t.Error("the ledger was written before the repair restored the local image")
+			}
+			if !led.settled[0] {
+				t.Error("the ledger was written before the repair's settle window elapsed")
+			}
+			got, err := real.Hashes(context.Background(), f.pid.ConnectionID, f.pid.PlatformArtistID)
+			if err != nil {
+				t.Fatalf("reading ledger: %v", err)
+			}
+			equalLedger(t, got, f.peerHashes())
+		})
 	}
 }
