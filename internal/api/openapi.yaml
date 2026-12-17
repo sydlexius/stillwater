@@ -4188,6 +4188,43 @@ paths:
                           type: string
                         error:
                           type: string
+                  platform_left:
+                    type: array
+                    description: >-
+                      Media-server backdrops that look like a removed picture
+                      but were NOT deleted, because their content was not that
+                      of a file quarantined in this run. A server backdrop is
+                      deleted only when it is perceptually similar to a removed
+                      picture AND either its sha256 is that of a file this run
+                      quarantined, or its content apart from Stillwater's
+                      provenance note matches such a file, and the EXIF
+                      orientation is the same and known. For a JPEG, all
+                      embedded APP1 metadata (EXIF and XMP) is ignored on both
+                      sides; for a PNG, only the ImageDescription text chunk
+                      is ignored. The second
+                      rule matches pictures the library import saved with that
+                      note. A WebP original is converted to PNG on import, so
+                      its server copy never matches and is listed. Anything
+                      else stays on the server and is listed here, once per
+                      artist, connection and sha256. This
+                      is the safeguard working, not a failure. A look-alike,
+                      a copy with a different orientation, and a copy whose
+                      picture data a server re-saved are listed. A restore
+                      uploads the quarantined file, with Stillwater's note and
+                      not the server copy's own metadata. Absent when nothing
+                      was left.
+                    items:
+                      type: object
+                      properties:
+                        artist_id:
+                          type: string
+                          description: The artist whose server item holds the copy.
+                        connection_id:
+                          type: string
+                        sha256:
+                          type: string
+                          description: >-
+                            Lowercase hex sha256 of the server copy's bytes.
         "400":
           description: >-
             Invalid scope (neither artist_id nor all_artists, or both at once),
