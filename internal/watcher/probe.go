@@ -78,7 +78,7 @@ func ProbeFSNotify(path string, timeout time.Duration) bool {
 			if ev.Has(fsnotify.Create) && filepath.Base(ev.Name) == probeName {
 				return true
 			}
-		case <-w.Errors:
+		case <-w.Errors: //nolint:errcheck // any watcher error just fails the probe; the value adds nothing to the false result
 			return false
 		case <-timer.C:
 			return false
