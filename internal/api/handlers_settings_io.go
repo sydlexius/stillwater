@@ -65,6 +65,65 @@ func (r *Router) handleSettingsExport(w http.ResponseWriter, req *http.Request) 
 	}
 }
 
+// parseSettingsImportRequest extracts the envelope, passphrase, and
+// admin-fallback opt-in (#1283) from a JSON or multipart import request. A
+// non-empty msg means the request was rejected with the returned status.
+func parseSettingsImportRequest(req *http.Request) (envelope settingsio.Envelope, passphrase string, adminFallbackTokens bool, status int, msg string) {
+	if strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
+		// Direct JSON body with passphrase field
+		body, err := io.ReadAll(io.LimitReader(req.Body, maxImportSize+1))
+		if err != nil {
+			return envelope, "", false, http.StatusBadRequest, "reading request body"
+		}
+		if len(body) > maxImportSize {
+			return envelope, "", false, http.StatusRequestEntityTooLarge, "file exceeds 10MB limit"
+		}
+
+		// Expect {"passphrase": "...", "envelope": {...}}
+		var payload struct {
+			Passphrase          string              `json:"passphrase"`
+			Envelope            settingsio.Envelope `json:"envelope"`
+			AdminFallbackTokens bool                `json:"admin_fallback_tokens"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return envelope, "", false, http.StatusBadRequest, "invalid JSON"
+		}
+		return payload.Envelope, payload.Passphrase, payload.AdminFallbackTokens, 0, ""
+	}
+
+	// Multipart form upload
+	if err := req.ParseMultipartForm(maxImportSize); err != nil {
+		return envelope, "", false, http.StatusBadRequest, "request too large or invalid multipart form"
+	}
+
+	passphrase = req.FormValue("passphrase")
+	// HTML checkboxes submit "on" when checked; accept the common
+	// truthy variants so a JSON-style form value (some HTMX form
+	// helpers emit "true") is interpreted the same way.
+	switch req.FormValue("admin_fallback_tokens") {
+	case "1", "true", "on":
+		adminFallbackTokens = true
+	}
+
+	file, _, err := req.FormFile("file")
+	if err != nil {
+		return envelope, "", false, http.StatusBadRequest, "missing file field"
+	}
+	defer file.Close() //nolint:errcheck // Close error not actionable on cleanup
+
+	data, err := io.ReadAll(io.LimitReader(file, maxImportSize+1))
+	if err != nil {
+		return envelope, "", false, http.StatusBadRequest, "reading uploaded file"
+	}
+	if len(data) > maxImportSize {
+		return envelope, "", false, http.StatusRequestEntityTooLarge, "file exceeds 10MB limit"
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return envelope, "", false, http.StatusBadRequest, "invalid JSON in uploaded file"
+	}
+	return envelope, passphrase, adminFallbackTokens, 0, ""
+}
+
 func (r *Router) handleSettingsImport(w http.ResponseWriter, req *http.Request) {
 	// HTMX does not swap on non-2xx by default, so for HX requests every error
 	// path must respond with 200 plus a red HTML fragment -- otherwise the
@@ -84,77 +143,10 @@ func (r *Router) handleSettingsImport(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
-	var envelope settingsio.Envelope
-	var passphrase string
-	// adminFallbackTokens is the opt-in for #1283. When true, api_tokens
-	// whose original owner is absent on the target (after the envelope's
-	// Users block has been applied) are reassigned to the importing admin
-	// rather than skipped. The form field is "admin_fallback_tokens" and
-	// the JSON field is the same; "1", "true", and "on" are accepted.
-	var adminFallbackTokens bool
-
-	ct := req.Header.Get("Content-Type")
-	if strings.HasPrefix(ct, "application/json") {
-		// Direct JSON body with passphrase field
-		body, err := io.ReadAll(io.LimitReader(req.Body, maxImportSize+1))
-		if err != nil {
-			writeImportErr(http.StatusBadRequest, "reading request body")
-			return
-		}
-		if len(body) > maxImportSize {
-			writeImportErr(http.StatusRequestEntityTooLarge, "file exceeds 10MB limit")
-			return
-		}
-
-		// Expect {"passphrase": "...", "envelope": {...}}
-		var payload struct {
-			Passphrase          string              `json:"passphrase"`
-			Envelope            settingsio.Envelope `json:"envelope"`
-			AdminFallbackTokens bool                `json:"admin_fallback_tokens"`
-		}
-		if err := json.Unmarshal(body, &payload); err != nil {
-			writeImportErr(http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		envelope = payload.Envelope
-		passphrase = payload.Passphrase
-		adminFallbackTokens = payload.AdminFallbackTokens
-	} else {
-		// Multipart form upload
-		if err := req.ParseMultipartForm(maxImportSize); err != nil {
-			writeImportErr(http.StatusBadRequest, "request too large or invalid multipart form")
-			return
-		}
-
-		passphrase = req.FormValue("passphrase")
-		// HTML checkboxes submit "on" when checked; accept the common
-		// truthy variants so a JSON-style form value (some HTMX form
-		// helpers emit "true") is interpreted the same way.
-		switch req.FormValue("admin_fallback_tokens") {
-		case "1", "true", "on":
-			adminFallbackTokens = true
-		}
-
-		file, _, err := req.FormFile("file")
-		if err != nil {
-			writeImportErr(http.StatusBadRequest, "missing file field")
-			return
-		}
-		defer file.Close() //nolint:errcheck // Close error not actionable on cleanup
-
-		data, err := io.ReadAll(io.LimitReader(file, maxImportSize+1))
-		if err != nil {
-			writeImportErr(http.StatusBadRequest, "reading uploaded file")
-			return
-		}
-		if len(data) > maxImportSize {
-			writeImportErr(http.StatusRequestEntityTooLarge, "file exceeds 10MB limit")
-			return
-		}
-		if err := json.Unmarshal(data, &envelope); err != nil {
-			writeImportErr(http.StatusBadRequest, "invalid JSON in uploaded file")
-			return
-		}
+	envelope, passphrase, adminFallbackTokens, status, msg := parseSettingsImportRequest(req)
+	if msg != "" {
+		writeImportErr(status, msg)
+		return
 	}
 
 	if passphrase == "" {

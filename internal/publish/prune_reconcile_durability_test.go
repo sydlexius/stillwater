@@ -13,6 +13,7 @@ import (
 	"github.com/sydlexius/stillwater/internal/database"
 	"github.com/sydlexius/stillwater/internal/encryption"
 	"github.com/sydlexius/stillwater/internal/publish/publishtest"
+	"github.com/sydlexius/stillwater/internal/pushledger"
 )
 
 // durabilityHarness wires a Publisher onto REAL SQLite-backed artist and
@@ -79,6 +80,7 @@ func durabilityPublisher(t *testing.T, connType, url, apiKey, userID, platformAr
 		ConnectionService: connSvc,
 		ImageWriteGate:    allowGate{},
 	})
+	p.SetFanartPushLedger(pushledger.New(db))
 	return p, a
 }
 

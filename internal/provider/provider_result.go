@@ -43,6 +43,8 @@ func (pr *ProviderResult) ImagesAttempted() bool { return pr.imagesAttempted }
 //
 // p must be non-nil. aimd may be nil; when nil, AIMD signals are skipped.
 // Cache management and registry lookup are the caller's responsibility.
+//
+//nolint:gocognit // the ladder's fallback and not-found-vs-transient rules are order dependent and read best in one place
 func FetchProviderResult(
 	ctx context.Context,
 	p Provider,
