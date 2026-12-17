@@ -57,14 +57,25 @@ func TestParseSettingsImportRequest(t *testing.T) {
 	multipartReq := func(fallback, file string) *http.Request {
 		var buf bytes.Buffer
 		mw := multipart.NewWriter(&buf)
-		// Writes to a bytes.Buffer cannot fail.
-		_ = mw.WriteField("passphrase", "secret")
-		_ = mw.WriteField("admin_fallback_tokens", fallback)
-		if file != "" {
-			fw, _ := mw.CreateFormFile("file", "backup.json")
-			_, _ = fw.Write([]byte(file))
+		t.Helper()
+		if err := mw.WriteField("passphrase", "secret"); err != nil {
+			t.Fatalf("WriteField passphrase: %v", err)
 		}
-		_ = mw.Close()
+		if err := mw.WriteField("admin_fallback_tokens", fallback); err != nil {
+			t.Fatalf("WriteField admin_fallback_tokens: %v", err)
+		}
+		if file != "" {
+			fw, err := mw.CreateFormFile("file", "backup.json")
+			if err != nil {
+				t.Fatalf("CreateFormFile: %v", err)
+			}
+			if _, err := fw.Write([]byte(file)); err != nil {
+				t.Fatalf("write file part: %v", err)
+			}
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatalf("Close multipart writer: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodPost, "/", &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		return req
