@@ -2,7 +2,10 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -284,6 +287,18 @@ func validateRepairEntry(entry RepairEntry) error {
 // unguarded read-modify-write on the shared manifest destroys. Different
 // operations, and different artists, proceed in parallel.
 func QuarantineImage(ctx context.Context, dir, opID, srcPath string, entry RepairEntry) error {
+	return QuarantineImageVerified(ctx, dir, opID, srcPath, entry, "")
+}
+
+// ErrQuarantineSourceChanged is returned when the source bytes no longer match
+// the digest the caller verified. Nothing was stored.
+var ErrQuarantineSourceChanged = errors.New("quarantine source changed since it was verified")
+
+// QuarantineImageVerified is QuarantineImage plus a content check: a non-empty
+// wantSHA256 (lowercase hex) must match the bytes read from srcPath, else
+// ErrQuarantineSourceChanged is returned before anything is stored. It closes
+// the window between a caller's verification read and this read.
+func QuarantineImageVerified(ctx context.Context, dir, opID, srcPath string, entry RepairEntry, wantSHA256 string) error {
 	opDir, err := repairOpDir(dir, opID)
 	if err != nil {
 		return err
@@ -316,6 +331,12 @@ func QuarantineImage(ctx context.Context, dir, opID, srcPath string, entry Repai
 		return fmt.Errorf("reading %s for quarantine: %w", filepath.Base(srcPath), err)
 	}
 
+	if wantSHA256 != "" {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != wantSHA256 {
+			return fmt.Errorf("%s: %w", filepath.Base(srcPath), ErrQuarantineSourceChanged)
+		}
+	}
 	entry.StoredName = repairStoredName(entry.SlotIndex, entry.FileName)
 	if entry.QuarantinedAt.IsZero() {
 		entry.QuarantinedAt = time.Now().UTC()

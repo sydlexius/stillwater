@@ -652,11 +652,18 @@ func (p *Publisher) DeletePollutedBackdropOnPlatforms(ctx context.Context, artis
 			result.Failures = append(result.Failures, PlatformBackdropOpFailure{ConnectionID: pid.ConnectionID, Err: connErr.Error()})
 			continue
 		}
-		if !conn.Enabled || conn.Status != "ok" || !conn.GetFeatureImageWrite() {
-			continue
-		}
+		// No backdrop client (e.g. Lidarr): nothing mirrored, nothing to report.
+		// Checked before the health gate so it is not a failure on every run.
 		client := phashPlatformClientFactory(conn, p.logger)
 		if client == nil {
+			continue
+		}
+		// Not silent: the polluted picture is still on that server.
+		if !conn.Enabled || conn.Status != "ok" || !conn.GetFeatureImageWrite() {
+			result.Failures = append(result.Failures, PlatformBackdropOpFailure{
+				ConnectionID: pid.ConnectionID,
+				Err:          "connection not enabled, healthy, and image-write-enabled; backdrop not deleted",
+			})
 			continue
 		}
 		unlock := p.lockPhashTarget(pid.ConnectionID, pid.PlatformArtistID)

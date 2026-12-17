@@ -262,7 +262,7 @@ That fresh sweep follows the same background-sweep rules as any other. So if a s
 
 ## Cross-artist backdrop pollution
 
-<!-- code: internal/api/handlers_phash_repair.go, internal/rule/phash_repair.go -->
+<!-- code: internal/api/handlers_phash_repair.go, internal/rule/phash_repair.go, internal/publish/phash_platform.go (skipped-connection failures) -->
 
 Where the two duplicate reports above find the *same* backdrop repeated within *one* artist, this report finds the harder case: a backdrop that belongs to one artist has bled into a **different** artist's backdrop slots. This happens when a media server's image fetcher saves an artist's promo shot under the wrong artist, so the picture ends up mirrored across two artists' fanart. The report matches backdrops by visual near-similarity (a perceptual hash) rather than byte-for-byte, because a re-encoded or resized copy is no longer byte-identical but is still the same picture in the wrong place.
 
@@ -290,6 +290,10 @@ Remediation is designed to be safe on an ambiguous signal:
 
 The response summarizes how many artists were processed, how many slots were removed, quarantined, or skipped, and any failures, with a per-slot breakdown. On a dry run, slots are reported as "would-remove" and nothing is touched. Each run is tagged with an operation id - keep it if you may want to restore the run later. If you no longer have it, the API can list an artist's back-outs, newest first, with each run's operation id. The list shows only back-outs that still hold quarantined backdrops, so a back-out you have fully restored no longer appears.
 
+To commit exactly what you previewed, bind the run to the preview. Every outcome in the response carries a `content_sha256`, the hash of the file's current content (it is left out when the file could not be read). Do a dry run for one artist, check the outcomes, then send the real run with `expect`, a list of the `content_sha256` values you approved. Only images whose current content is in that list are removed. Any other flagged image is skipped with the reason `not_previewed`, so a backdrop that was swapped, or newly flagged, since the preview stays put. If a file changes after that check but before it is moved to quarantine, it is skipped as `content_changed`. `expect` works for a single artist only, so combining it with all artists is rejected, and an empty list is rejected rather than read as "no constraint". Omit `expect` for no constraint.
+
+The result also reports what happened on your media servers. `platform_deleted` counts the mirrored backdrops actually deleted from them. `platform_failures` lists each connection where the delete did not complete, with a scrubbed error message. That includes a connection that was skipped because it is disabled, unhealthy, or has image writes turned off, so the polluted picture may still be on that server. A platform failure never undoes the local removal: the backdrop is still quarantined and removed locally.
+
 ### Restore a back-out
 
 If a back-out removed a backdrop that was not actually pollution, the restore puts that operation's quarantined backdrops back - both locally and on the platforms they were deleted from. It is admin-only.
@@ -301,6 +305,8 @@ Restore is content-addressed: it appends a recovered backdrop at the next free s
 - **Restored** - the backdrop was written back to disk.
 - **Already present** - a byte-identical copy was already there, so nothing was needed.
 - **Needs review** - a surviving backdrop only *resembles* the quarantined one but is not identical, so the restore was declined and the quarantined copy is kept for you to settle by hand. This is deliberately not counted as success.
+
+The restore response also reports the media-server side, separately from the on-disk counts. `platform_restored` counts backdrops uploaded back to a server, `platform_already_present` counts servers that already held the picture, and `platform_failures` lists each connection where the upload did not complete (including one skipped because it is disabled, unhealthy, or has image writes off). When a server upload fails, the quarantined copy is kept even though the local restore succeeded, so running the same restore again retries the upload.
 
 ### One repair at a time
 

@@ -15,7 +15,7 @@
 // Routes (both admin-only via requireForeignAdmin; snake_case JSON):
 //
 //	POST {basePath}/api/v1/reports/phash-mismatch/remediate
-//	     {artist_id?, all_artists, dry_run, tolerance}
+//	     {artist_id?, all_artists, dry_run, tolerance, expect?}
 //	POST {basePath}/api/v1/reports/phash-mismatch/restore
 //	     {artist_id, op_id}
 //
@@ -38,6 +38,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/sydlexius/stillwater/internal/rule"
@@ -83,6 +84,40 @@ type phashRemediateRequest struct {
 	// Tolerance overrides the similarity cutoff. Zero (omitted) selects the
 	// detector's default; a provided value must be in (0, 1].
 	Tolerance float64 `json:"tolerance"`
+	// Expect is the optional allow-list of file contents (lowercase hex sha256)
+	// the operator previewed, taken from content_sha256 on a dry run's
+	// outcomes. When present, a slot is removed only if its live content is in
+	// the list; others are skipped with reason "not_previewed". Omitted means
+	// no constraint. A present-but-empty list is a 400, never "no constraint".
+	Expect []string `json:"expect"`
+}
+
+// sha256HexRe is the exact shape of a digest in Expect: 64 lowercase hex chars.
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// validateExpect checks the allow-list at the API boundary and returns it as a
+// set for the pipeline, plus an error message (empty on success) for a 400. A
+// nil request list (field omitted or null) yields a nil set, which
+// the pipeline reads as "no constraint"; a non-nil list always yields a
+// non-nil, non-empty set.
+func validateExpect(expect []string, allArtists bool) (map[string]struct{}, string) {
+	if expect == nil {
+		return nil, ""
+	}
+	if allArtists {
+		return nil, "expect cannot be combined with all_artists"
+	}
+	if len(expect) == 0 {
+		return nil, "expect must not be empty; omit it for no constraint"
+	}
+	set := make(map[string]struct{}, len(expect))
+	for _, d := range expect {
+		if !sha256HexRe.MatchString(d) {
+			return nil, "expect entries must be 64 lowercase hex characters (sha256)"
+		}
+		set[d] = struct{}{}
+	}
+	return set, ""
 }
 
 // phashRestoreRequest is the POST body for the restore endpoint.
@@ -203,6 +238,12 @@ func (r *Router) handlePHashMismatchRemediate(w http.ResponseWriter, req *http.R
 		scope.Tolerance = body.Tolerance
 	}
 
+	expectSet, expectErr := validateExpect(body.Expect, body.AllArtists)
+	if expectErr != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": expectErr})
+		return
+	}
+
 	release, ok := r.claimPHashRepairSlot(w)
 	if !ok {
 		return
@@ -223,8 +264,9 @@ func (r *Router) handlePHashMismatchRemediate(w http.ResponseWriter, req *http.R
 	defer cancel()
 
 	result, err := remediator.RemediatePHashMismatches(ctx, scope, rule.PHashRemediateOpts{
-		AllArtists: body.AllArtists,
-		DryRun:     body.DryRun,
+		AllArtists:   body.AllArtists,
+		DryRun:       body.DryRun,
+		ExpectSHA256: expectSet,
 	})
 	if err != nil {
 		r.logger.Error("remediating phash mismatches", slog.String("error", err.Error()))

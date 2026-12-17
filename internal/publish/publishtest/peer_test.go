@@ -2,7 +2,10 @@ package publishtest
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/sydlexius/stillwater/internal/connection"
+	"github.com/sydlexius/stillwater/internal/connection/emby"
+	"github.com/sydlexius/stillwater/internal/connection/jellyfin"
 )
 
 // img returns a small distinct payload per n. The fake never decodes images,
@@ -274,26 +279,61 @@ func TestPeer_EmbyUploadPastLengthAppendsAnd500s(t *testing.T) {
 }
 
 // TestPeer_UnmatchedRequestsAreLogged: a path the fake does not model (the
-// UNINDEXED backdrop POST/DELETE production sends) is logged, answers 404 and
-// changes nothing.
+// UNINDEXED backdrop DELETE production sends) is logged, answers 404 and
+// changes nothing. The unindexed POST is modeled, see
+// TestPeer_UnindexedPostAppends.
 func TestPeer_UnmatchedRequestsAreLogged(t *testing.T) {
 	p := NewPeer(connection.TypeEmby, [][]byte{img(1)})
 	srv := httptest.NewServer(p)
 	defer srv.Close()
-	for _, m := range []string{http.MethodPost, http.MethodDelete} {
-		req, _ := http.NewRequest(m, srv.URL+"/Items/item1/Images/Backdrop", nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/Items/item1/Images/Backdrop", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
+	_ = resp.Body.Close()
 	wantState(t, p, img(1))
-	if p.RequestCount(http.MethodPost) != 1 || p.RequestCount(http.MethodDelete) != 1 {
-		t.Fatalf("unindexed requests not logged: %+v", p.Requests())
+	if p.RequestCount(http.MethodDelete) != 1 {
+		t.Fatalf("unindexed request not logged: %+v", p.Requests())
 	}
 	if r := p.Requests()[0]; r.Index != UnmatchedIndex || r.Status != http.StatusNotFound || r.Mutated {
 		t.Errorf("unmatched entry = %+v", r)
+	}
+}
+
+// TestPeer_UnindexedPostAppends proves the fake ITSELF models the unindexed
+// POST .../Images/Backdrop (what the phash restore sends through the real
+// client's UploadImage) as an append, before any restore test relies on it:
+// it adds one slot at the end for both peer kinds, never replaces, and a
+// faulted call changes nothing.
+func TestPeer_UnindexedPostAppends(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, typ := range bothTypes() {
+		t.Run(typ, func(t *testing.T) {
+			p := NewPeer(typ, [][]byte{img(1), img(2)})
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			var up connection.ImageUploader
+			if typ == connection.TypeEmby {
+				up = emby.New(srv.URL, "k", "u1", logger)
+			} else {
+				up = jellyfin.New(srv.URL, "k", "u1", logger)
+			}
+			ctx := context.Background()
+			if err := up.UploadImage(ctx, "item1", "fanart", img(9), "image/jpeg"); err != nil {
+				t.Fatalf("unindexed upload: %v", err)
+			}
+			wantState(t, p, img(1), img(2), img(9))
+			if r := p.Requests(); len(r) != 1 || r[0].Index != AppendIndex || !r[0].Mutated {
+				t.Errorf("log = %+v, want one Mutated AppendIndex request", r)
+			}
+
+			p.InjectFault(http.MethodPost, AppendIndex, 1)
+			if err := up.UploadImage(ctx, "item1", "fanart", img(8), "image/jpeg"); err == nil {
+				t.Fatal("faulted unindexed upload succeeded")
+			}
+			wantState(t, p, img(1), img(2), img(9))
+		})
 	}
 }
 

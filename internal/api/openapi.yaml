@@ -4022,6 +4022,20 @@ paths:
                 dry_run:
                   type: boolean
                   description: Preview the outcomes without mutating anything.
+                expect:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    pattern: "^[0-9a-f]{64}$"
+                  description: >-
+                    Allow-list of content_sha256 values from a preview. When
+                    present, a slot is quarantined ONLY if its live on-disk
+                    sha256 is in this list; every other flagged slot is skipped
+                    with reason not_previewed and left on disk. Omit it for no
+                    constraint. An empty array is rejected (400), never treated
+                    as "no constraint". Single-artist scope only: combining it
+                    with all_artists is rejected (400).
                 tolerance:
                   description: >-
                     Override the similarity cutoff. Omit (or 0) to use the
@@ -4106,10 +4120,41 @@ paths:
                             run), or "failed".
                         reason:
                           type: string
+                          description: >-
+                            Why a slot was skipped or failed. "not_previewed"
+                            means the slot's live content_sha256 was not in the
+                            request's expect list, so it was left on disk.
+                            "content_changed": the file changed after verification.
+                        content_sha256:
+                          type: string
+                          description: >-
+                            Lowercase hex sha256 of the slot's bytes as read
+                            from disk at re-verification. Send these values back
+                            as expect to commit exactly what was previewed.
+                  platform_deleted:
+                    type: integer
+                    description: >-
+                      Mirrored backdrops actually deleted from platforms.
+                  platform_failures:
+                    type: array
+                    description: >-
+                      Platform deletes that failed. The local removal still
+                      stands; the platform may still hold the polluted picture.
+                      Error text is scrubbed of credentials. connection_id is
+                      empty when the whole platform step failed.
+                    items:
+                      type: object
+                      properties:
+                        connection_id:
+                          type: string
+                        error:
+                          type: string
         "400":
           description: >-
             Invalid scope (neither artist_id nor all_artists, or both at once),
-            a malformed body, or a tolerance outside (0, 1].
+            a malformed body, a tolerance outside (0, 1], or an invalid expect
+            (empty array, an entry that is not 64 lowercase hex characters, or
+            expect combined with all_artists).
           content:
             application/json:
               schema:
@@ -4390,7 +4435,32 @@ paths:
                     type: array
                     items:
                       type: string
-                    description: Per-entry error strings, if any.
+                    description: >-
+                      Per-entry error strings, if any.
+                  platform_restored:
+                    type: integer
+                    description: >-
+                      Backdrops re-uploaded to a platform by this restore.
+                  platform_already_present:
+                    type: integer
+                    description: >-
+                      Platform targets that already held the picture, so nothing
+                      was uploaded.
+                  platform_failures:
+                    type: array
+                    description: >-
+                      Platform re-uploads that failed. The local restore still
+                      stands, but the quarantine entry is kept, so running the
+                      restore again retries the platform re-upload.
+                      Error text is scrubbed of credentials. connection_id is
+                      empty when the whole platform step failed.
+                    items:
+                      type: object
+                      properties:
+                        connection_id:
+                          type: string
+                        error:
+                          type: string
         "400":
           description: artist_id or op_id was missing, or the body was malformed.
           content:

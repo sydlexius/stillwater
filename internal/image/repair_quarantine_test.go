@@ -2,6 +2,9 @@ package image
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -551,5 +554,23 @@ func TestSetRepairEntryPlatformTargets_RejectsATraversingOpID(t *testing.T) {
 		[]RepairPlatformTarget{{ConnectionID: "c", PlatformArtistID: "p"}})
 	if err == nil {
 		t.Fatal("a traversing op id must be rejected")
+	}
+}
+
+// TestQuarantineImageVerified_RefusesChangedSource: a swapped file is refused.
+func TestQuarantineImageVerified_RefusesChangedSource(t *testing.T) {
+	dir := t.TempDir()
+	src := quarantineFixture(t, dir, "fanart2.jpg", "verified-bytes")
+	sum := sha256.Sum256([]byte("verified-bytes"))
+	want := hex.EncodeToString(sum[:])
+	if err := os.WriteFile(src, []byte("swapped-bytes"), 0o644); err != nil { // swapped after verification
+		t.Fatal(err)
+	}
+	entry := RepairEntry{SlotIndex: 1, FileName: "fanart2.jpg"}
+	if err := QuarantineImageVerified(context.Background(), dir, "op-swap", src, entry, want); !errors.Is(err, ErrQuarantineSourceChanged) {
+		t.Fatalf("err = %v, want ErrQuarantineSourceChanged", err)
+	}
+	if m, _ := ReadRepairManifest(context.Background(), dir, "op-swap"); m != nil && len(m.Entries) != 0 {
+		t.Errorf("a refused quarantine must store nothing: %+v", m)
 	}
 }
