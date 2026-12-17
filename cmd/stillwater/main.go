@@ -56,6 +56,7 @@ import (
 	"github.com/sydlexius/stillwater/internal/provider/wikidata"
 	"github.com/sydlexius/stillwater/internal/provider/wikipedia"
 	"github.com/sydlexius/stillwater/internal/publish"
+	"github.com/sydlexius/stillwater/internal/pushledger"
 	"github.com/sydlexius/stillwater/internal/rule"
 	"github.com/sydlexius/stillwater/internal/scanner"
 	"github.com/sydlexius/stillwater/internal/scraper"
@@ -1008,6 +1009,9 @@ func (a *Application) wireRuleEngine(ctx context.Context, logger *slog.Logger) e
 		// the event bus so the SSE hub can surface them as toasts.
 		Notifier: publish.NewBusNotifier(a.eventBus),
 	})
+	// #3175: record the fanart bytes pushed to Emby so a later cleanup can tell
+	// Stillwater-written images from operator-added ones.
+	a.publisher.SetFanartPushLedger(pushledger.New(db))
 	// LockSync pulls platform-side <lockdata> changes back into Stillwater
 	// (issue #1726 Part C). Wired here because all three dependencies
 	// (DB, connection service, artist service) are now ready.

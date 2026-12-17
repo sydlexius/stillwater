@@ -299,6 +299,12 @@ type Publisher struct {
 	// double delete or a duplicate upload. See lockPhashTarget in
 	// phash_platform.go. Keyed lazily; entries are cheap and never removed.
 	phashTargetLocks sync.Map
+
+	// pushLedger records the fanart bytes this publisher landed on Emby (#3175).
+	// pushLedgerNilOnce makes the "ledger not wired" error log once, not per push.
+	pushLedger        FanartPushLedger
+	pushLedgerNilOnce sync.Once
+
 	// backdropWriteObserver, when set, is told about every write-intent lock
 	// of a backdrop target. See lockPhashTarget.
 	backdropWriteObserver atomic.Pointer[func(connectionID, platformArtistID string)]
@@ -436,6 +442,53 @@ func (p *Publisher) SetCollisionNotifier(n *collision.Notifier, idx FanartIdenti
 	if p != nil {
 		p.collisionNotifier = n
 		p.fanartIdentity = idx
+	}
+}
+
+// FanartPushLedger records that Stillwater pushed exact fanart bytes to a
+// platform item, so a later cleanup can tell Stillwater-written images from
+// ones an operator added (#3175). *pushledger.Ledger implements it.
+type FanartPushLedger interface {
+	Record(ctx context.Context, connectionID, platformArtistID, contentHash string) error
+}
+
+// SetFanartPushLedger wires the push ledger. Set after construction, before the
+// first push. Leaving it unset is a wiring bug: recording then no-ops and logs
+// an error once (see recordFanartPush).
+func (p *Publisher) SetFanartPushLedger(l FanartPushLedger) {
+	if p != nil {
+		p.pushLedger = l
+	}
+}
+
+// recordFanartPush notes in the push ledger that data, the EXACT bytes just
+// sent, landed on the platform item. Call it only after an affirmative landing:
+// a clean upload, or a verified-landed upload that returned an error. Never call
+// it for bytes read back from a platform (a restore), since that would credit an
+// operator's image to Stillwater.
+//
+// Only connections that replace by index (Emby) are recorded. Jellyfin appends
+// and resyncs the whole set, so a per-image ledger has no meaning there.
+//
+// It never fails the push: the bytes already landed, and a missing row only
+// means the image is later treated as not Stillwater's, which is the safe side.
+func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, data []byte) {
+	if p == nil || conn == nil || !connection.SupportsIndexedBackdropReplace(conn.Type) {
+		return
+	}
+	if p.pushLedger == nil {
+		p.pushLedgerNilOnce.Do(func() {
+			p.logger.Error("fanart push ledger not wired; Emby pushes are not being recorded")
+		})
+		return
+	}
+	// WithoutCancel: the bytes already landed, so a caller that cancels now (an
+	// aborted request, a shutdown) must not lose the record of them.
+	if err := p.pushLedger.Record(context.WithoutCancel(ctx), pid.ConnectionID, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
+		p.logger.Warn("recording fanart push in the ledger; the push itself succeeded",
+			slog.String("connection", conn.Name), slog.String("platform_artist_id", pid.PlatformArtistID),
+			slog.String("artist_id", a.ID), slog.String("artist", artistDisplayName(a)),
+			slog.String("error", err.Error()))
 	}
 }
 
@@ -1328,6 +1381,7 @@ func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, p
 			p.notifyPushFailure(pid.ConnectionID, conn.Name, classifyPushErr(uploadErr), a.ID, artistDisplayName(a), pushOpImageUpload, uploadErr)
 			return true, truncateWarning(fmt.Sprintf("%s (%s): image upload failed", conn.Name, conn.Type))
 		}
+		p.recordFanartPush(ctx, a, conn, pid, data)
 		return true, ""
 	default: // fanartTargetAppend
 		// LOUD, not silent: this is the one case where the fix cannot do
@@ -3161,11 +3215,13 @@ func (p *Publisher) uploadFanartSetIssued(ctx context.Context, u fanartUpload) (
 		uploadErr := u.uploader.UploadImageAtIndex(ctx, u.pid.PlatformArtistID, "fanart", idx, data, ct)
 		if uploadErr == nil {
 			p.recordUpload(cache, &trackedCount, idx, data, canRead)
+			p.recordFanartPush(ctx, u.artist, u.conn, u.pid, data)
 			continue
 		}
 		if pastCount {
 			landed, count, readFailed := p.confirmLanded(ctx, u, cache, data, idx, uploadErr)
 			if landed {
+				p.recordFanartPush(ctx, u.artist, u.conn, u.pid, data)
 				trackedCount = count
 				continue
 			}

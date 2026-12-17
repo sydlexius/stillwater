@@ -1,0 +1,311 @@
+package publish
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/sydlexius/stillwater/internal/artist"
+	"github.com/sydlexius/stillwater/internal/connection"
+	img "github.com/sydlexius/stillwater/internal/image"
+	"github.com/sydlexius/stillwater/internal/publish/publishtest"
+	"github.com/sydlexius/stillwater/internal/pushledger"
+)
+
+// These tests pin the push ledger recording rule (#3175 S1): a hash is written
+// only after the exact bytes AFFIRMATIVELY landed on an Emby item, never for a
+// failed or unconfirmed upload, Jellyfin, or a restore. The strongest check is
+// that the ledger equals the hashes of what the peer really holds.
+
+type ledgerFixture struct {
+	p    *Publisher
+	a    *artist.Artist
+	peer *publishtest.Peer
+	conn *connection.Connection
+	pid  artist.PlatformID
+}
+
+func newLedgerFixture(t *testing.T, connType string, seed, local [][]byte) *ledgerFixture {
+	t.Helper()
+	ctx := context.Background()
+	peer := publishtest.NewPeer(connType, seed)
+	p, a := durabilityHarness(t, connType, peer, local)
+	pids, err := p.artistService.GetPlatformIDs(ctx, a.ID)
+	if err != nil || len(pids) != 1 {
+		t.Fatalf("platform ids = %v, %v; want exactly one", pids, err)
+	}
+	conn, err := p.connectionService.GetByID(ctx, pids[0].ConnectionID)
+	if err != nil {
+		t.Fatalf("loading connection: %v", err)
+	}
+	return &ledgerFixture{p: p, a: a, peer: peer, conn: conn, pid: pids[0]}
+}
+
+// recorded returns the ledger's hashes for the fixture's platform item.
+func (f *ledgerFixture) recorded(t *testing.T) []string {
+	t.Helper()
+	got, err := f.p.pushLedger.(*pushledger.Ledger).Hashes(context.Background(), f.pid.ConnectionID, f.pid.PlatformArtistID)
+	if err != nil {
+		t.Fatalf("reading ledger: %v", err)
+	}
+	return got
+}
+
+// peerHashes returns the sorted hashes of what the peer holds right now.
+func (f *ledgerFixture) peerHashes() []string {
+	held, _ := f.peer.State()
+	return hashesOf(held...)
+}
+
+func hashesOf(bs ...[]byte) []string {
+	out := []string{}
+	for _, b := range bs {
+		out = append(out, sha256Hex(b))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// sha256Hex computes the expected ledger value independently of
+// img.ContentHash, so a change to the production hash cannot agree with itself.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// uploadSet runs one full-set upload of snap straight through
+// uploadFanartSetIssued, using the real HTTP clients against the peer. It
+// reaches states a directory sync cannot easily build (an unreadable slot, so
+// an upload goes past the platform's count).
+func (f *ledgerFixture) uploadSet(snap []fanartSnapshot) []string {
+	c := newFanartReplaceClient(f.conn, silentLogger())
+	warnings, _ := f.p.uploadFanartSetIssued(context.Background(), fanartUpload{
+		artist: f.a, conn: f.conn, pid: f.pid, uploader: c, reader: c, snapshot: snap,
+		identityIdx: []img.FanartIdentityEntry{}, notified: map[string]bool{},
+	})
+	return warnings
+}
+
+func equalLedger(t *testing.T, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("ledger = %v, want %v", got, want)
+	}
+}
+
+func TestFanartPush_Emby_RecordsLandedHashes(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 61), bandJPEG(t, 62), bandJPEG(t, 63), bandJPEG(t, 64), bandJPEG(t, 65)}
+	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+	if w := f.p.SyncAllFanartToPlatforms(context.Background(), f.a); len(w) != 0 {
+		t.Fatalf("push warnings = %v, want none", w)
+	}
+	holdsExactly(t, "after the push", f.peer, local) // PRECONDITION: all five landed
+	// The ledger holds the sha256 of the exact bytes the peer now holds.
+	equalLedger(t, f.recorded(t), f.peerHashes())
+}
+
+// A failed upload must not be recorded. The peer ends up holding only what
+// landed, and the ledger must match that exactly: image 3 never reached it.
+func TestFanartPush_Emby_FailedUploadNotRecorded(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 61), bandJPEG(t, 62), bandJPEG(t, 63), bandJPEG(t, 64), bandJPEG(t, 65)}
+	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+	f.peer.InjectFault("POST", 3, 1)
+	if w := f.p.SyncAllFanartToPlatforms(context.Background(), f.a); len(w) != 1 {
+		t.Fatalf("push warnings = %v, want exactly one (the failed upload)", w)
+	}
+	if slices.Contains(f.peerHashes(), sha256Hex(local[3])) {
+		t.Fatal("precondition: image 3 must not have landed")
+	}
+	got := f.recorded(t)
+	if slices.Contains(got, sha256Hex(local[3])) {
+		t.Errorf("ledger records the failed upload's hash: %v", got)
+	}
+	equalLedger(t, got, f.peerHashes())
+}
+
+// The Emby quirk: an upload past the platform's count lands but answers 500.
+// When the peer's own content confirms it, the bytes are recorded; when the
+// write was dropped, they are not.
+func TestFanartPush_Emby_PastCountUpload(t *testing.T) {
+	A, B, C, D := bandJPEG(t, 71), bandJPEG(t, 72), bandJPEG(t, 73), bandJPEG(t, 74)
+	// Slot 3 is unreadable locally (spends the index), so slot 4 goes past count 3.
+	snap := []fanartSnapshot{{path: "fanart4.jpg", index: 3}, {path: "fanart5.jpg", index: 4, data: D}}
+	for _, tc := range []struct {
+		name     string
+		fault    bool
+		wantHeld int
+		want     []string
+	}{
+		{"landed despite the error is recorded", false, 4, hashesOf(D)},
+		{"not landed is not recorded", true, 3, []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLedgerFixture(t, connection.TypeEmby, [][]byte{A, B, C}, nil)
+			if tc.fault {
+				f.peer.InjectFault("POST", 4, 1)
+			}
+			w := f.uploadSet(snap)
+			if held, _ := f.peer.State(); len(held) != tc.wantHeld {
+				t.Fatalf("precondition: peer holds %d backdrops, want %d", len(held), tc.wantHeld)
+			}
+			if tc.fault != (len(w) == 1) {
+				t.Errorf("warnings = %v, want a failure warning only for the dropped write", w)
+			}
+			equalLedger(t, f.recorded(t), tc.want)
+		})
+	}
+}
+
+// The single-image Emby path (uploadFanartForSync) records its indexed write.
+func TestFanartPush_Emby_SingleImageIndexedPath(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 81)}
+	for _, fault := range []bool{false, true} {
+		name := "clean"
+		if fault {
+			name = "failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+			if fault {
+				f.peer.InjectFault("POST", 0, 1)
+			}
+			f.p.SyncImageToPlatforms(context.Background(), f.a, "fanart")
+			want := []string{}
+			if !fault {
+				holdsExactly(t, "after the push", f.peer, local) // PRECONDITION
+				want = f.peerHashes()
+			}
+			equalLedger(t, f.recorded(t), want)
+		})
+	}
+}
+
+// Jellyfin appends and resyncs the whole set, so it is never recorded.
+func TestFanartPush_Jellyfin_NotRecorded(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 91), bandJPEG(t, 92)}
+	t.Run("full set and single image", func(t *testing.T) {
+		f := newLedgerFixture(t, connection.TypeJellyfin, nil, local)
+		f.p.SyncAllFanartToPlatforms(context.Background(), f.a)
+		holdsExactly(t, "after the full-set push", f.peer, local) // PRECONDITION
+		f.p.SyncImageToPlatforms(context.Background(), f.a, "fanart")
+		equalLedger(t, f.recorded(t), []string{})
+	})
+	// A Jellyfin upload that reaches the record call directly must still be
+	// refused by recordFanartPush's own platform gate.
+	t.Run("record site refuses a Jellyfin connection", func(t *testing.T) {
+		f := newLedgerFixture(t, connection.TypeJellyfin, nil, nil)
+		f.uploadSet([]fanartSnapshot{{path: "fanart.jpg", index: 0, data: local[0]}})
+		if held, _ := f.peer.State(); len(held) != 1 {
+			t.Fatalf("precondition: peer holds %d backdrops, want 1", len(held))
+		}
+		equalLedger(t, f.recorded(t), []string{})
+	})
+}
+
+// A restore re-uploads bytes that came FROM the platform, so recording them
+// would credit an operator's image to Stillwater. publishtest.Peer models only
+// the indexed endpoint and a restore appends without an index, so the
+// platform side here is the phash fake (the ledger and harness are the real
+// ones).
+func TestRestoreBackdrop_NotRecorded(t *testing.T) {
+	A, restored := bandJPEG(t, 101), bandJPEG(t, 102)
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	platform := &fakePhashClient{backdrops: [][]byte{A}}
+	withFakePhashClient(t, platform)
+	res, err := f.p.RestoreBackdropToPlatforms(context.Background(),
+		[]img.RepairPlatformTarget{{ConnectionID: f.pid.ConnectionID, PlatformArtistID: f.pid.PlatformArtistID}}, restored, testTolerance)
+	if err != nil || res.Appended != 1 || platform.uploads != 1 {
+		t.Fatalf("restore = %+v, %v, uploads %d; want one appended", res, err, platform.uploads)
+	}
+	equalLedger(t, f.recorded(t), []string{})
+}
+
+// cancelAfterUpload cancels the caller's context as soon as the peer has
+// accepted the bytes, like a request that is aborted right after its upload.
+type cancelAfterUpload struct {
+	connection.IndexedImageUploader
+	cancel context.CancelFunc
+}
+
+func (u cancelAfterUpload) UploadImageAtIndex(ctx context.Context, id, typ string, idx int, data []byte, ct string) error {
+	err := u.IndexedImageUploader.UploadImageAtIndex(ctx, id, typ, idx, data, ct)
+	u.cancel()
+	return err
+}
+
+func TestFanartPush_Emby_CancelAfterUploadStillRecords(t *testing.T) {
+	data := bandJPEG(t, 131)
+	f := newLedgerFixture(t, connection.TypeEmby, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newFanartReplaceClient(f.conn, silentLogger())
+	f.p.uploadFanartSetIssued(ctx, fanartUpload{
+		artist: f.a, conn: f.conn, pid: f.pid, uploader: cancelAfterUpload{c, cancel}, reader: c,
+		snapshot: []fanartSnapshot{{path: "fanart.jpg", data: data}}, notified: map[string]bool{},
+	})
+	holdsExactly(t, "after the upload", f.peer, [][]byte{data}) // PRECONDITION
+	if ctx.Err() == nil {
+		t.Fatal("precondition: the context must be canceled")
+	}
+	equalLedger(t, f.recorded(t), f.peerHashes())
+}
+
+// errLedger fails every write, and counts the attempts so a test can tell
+// "tried and failed" from "never tried".
+type errLedger struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (l *errLedger) Record(context.Context, string, string, string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	return errors.New("disk full")
+}
+
+// A ledger write error must never fail a push whose bytes already landed.
+func TestFanartPush_LedgerWriteErrorDoesNotFailPush(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 111), bandJPEG(t, 112), bandJPEG(t, 113)}
+	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+	led := &errLedger{}
+	f.p.SetFanartPushLedger(led)
+	var logs bytes.Buffer
+	f.p.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	if w := f.p.SyncAllFanartToPlatforms(context.Background(), f.a); len(w) != 0 {
+		t.Errorf("push warnings = %v, want none: a ledger error must not surface as a push failure", w)
+	}
+	holdsExactly(t, "after the push", f.peer, local)
+	if led.calls != len(local) {
+		t.Errorf("ledger write attempts = %d, want %d", led.calls, len(local))
+	}
+	// The warning must say which item lost its row.
+	for _, want := range []string{"platform_artist_id=" + f.pid.PlatformArtistID, "artist_id=" + f.a.ID, "artist="} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("ledger warning lacks %q: %s", want, logs.String())
+		}
+	}
+}
+
+// A nil ledger is a wiring bug: the push still works, and the error is logged
+// once, not once per image.
+func TestFanartPush_NilLedgerLogsOnceAndPushes(t *testing.T) {
+	local := [][]byte{bandJPEG(t, 121), bandJPEG(t, 122)}
+	f := newLedgerFixture(t, connection.TypeEmby, nil, local)
+	var buf bytes.Buffer
+	f.p.logger = slog.New(slog.NewTextHandler(&buf, nil))
+	f.p.SetFanartPushLedger(nil)
+	f.p.SyncAllFanartToPlatforms(context.Background(), f.a)
+	f.p.SyncAllFanartToPlatforms(context.Background(), f.a)
+	holdsExactly(t, "after the pushes", f.peer, local)
+	if n := strings.Count(buf.String(), "fanart push ledger not wired"); n != 1 {
+		t.Errorf("not-wired error logged %d times, want exactly once", n)
+	}
+}
