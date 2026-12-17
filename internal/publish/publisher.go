@@ -304,6 +304,9 @@ type Publisher struct {
 	// pushLedgerNilOnce makes the "ledger not wired" error log once, not per push.
 	pushLedger        FanartPushLedger
 	pushLedgerNilOnce sync.Once
+	// fanartRemovals clears a removal record when a push repair writes fanart
+	// back to disk (#3175 S2c). nil disables the clear.
+	fanartRemovals *img.FanartRemovalRecorder
 	// pushReader is the ledger's read side, for the stale-tail prune (#3175);
 	// staleLedgerNilOnce logs its "not wired" error once, not per target.
 	pushReader         FanartPushReader
@@ -477,6 +480,20 @@ func (p *Publisher) SetFanartPushLedger(l FanartPushLedger) {
 		// reports a failure instead of an empty answer.
 		p.pushReader, _ = l.(FanartPushReader)
 	}
+}
+
+// SetFanartRemovalRecorder wires the removal recorder so a push repair that
+// writes fanart back clears its record (#3175 S2c). nil disables the clear;
+// the scan or the registry trigger then clears it later.
+func (p *Publisher) SetFanartRemovalRecorder(rec *img.FanartRemovalRecorder) {
+	if p != nil {
+		p.fanartRemovals = rec
+	}
+}
+
+// FanartRemovalRecorder returns the wired recorder, or nil (boot-wiring tests).
+func (p *Publisher) FanartRemovalRecorder() *img.FanartRemovalRecorder {
+	return p.fanartRemovals
 }
 
 // landedFanart is one fanart upload that affirmatively landed on an Emby item.
@@ -2658,6 +2675,12 @@ func (p *Publisher) reassertLocalImage(ctx context.Context, a *artist.Artist, im
 	if writeErr := filesystem.WriteFileAtomic(filePath, data, 0o644); writeErr != nil {
 		p.logger.Error("restoring the local image after a peer removed it FAILED; the artwork is now lost locally",
 			"artist", a.Name, "type", imageType, "path", filePath, "error", writeErr.Error())
+		return
+	}
+	// The bytes are local again, so their removal record must go. This path
+	// writes no artist_images hash, so the trigger never sees it (#3175 S2c).
+	if imageType == "fanart" {
+		p.fanartRemovals.ClearFanartRemoval(ctx, a.ID, img.ContentHash(data))
 	}
 }
 

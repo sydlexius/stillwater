@@ -587,7 +587,12 @@ func (r *Router) handleFanartSlotDelete(w http.ResponseWriter, req *http.Request
 	img.MarkDeleteIntent(r.imageDir(a), "fanart")
 
 	deleted := filepath.Base(paths[slot])
-	if removeErr := r.fileRemover.Remove(paths[slot]); removeErr != nil {
+	// The removal recorder hashes the file before unlinking it and records the
+	// deletion on the fanart-removal ledger afterwards, unless another local
+	// image file still holds the same bytes (#3175 S2c). The record never
+	// fails the operator's delete: a missing record only means a platform copy
+	// will not be cleaned up automatically.
+	if removeErr := r.fanartRemovals.RemoveFanartRecorded(req.Context(), r.imageDir(a), a.ID, paths[slot], r.fileRemover.Remove, nil); removeErr != nil {
 		r.logger.Error("deleting fanart slot",
 			slog.String("artist_id", artistID),
 			slog.Int("slot", slot),

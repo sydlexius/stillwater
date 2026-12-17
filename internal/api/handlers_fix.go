@@ -8,6 +8,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -190,6 +191,13 @@ func (r *Router) capturePreFixState(ctx context.Context, violationID string) *pr
 		}
 	}
 
+	// A fanart fix can CREATE the primary file and undo then removes it, a
+	// deliberate deletion that is recorded; captureFanartFilesForUndo builds
+	// that revert (MultiFileRevert cannot).
+	if rv.RuleID == rule.RuleFanartExists || rv.RuleID == rule.RuleFanartMinRes || rv.RuleID == rule.RuleFanartAspect {
+		return r.captureFanartFilesForUndo(ctx, a)
+	}
+
 	snaps := captureFilesForRule(ctx, a, rv.RuleID, r)
 	if len(snaps) == 0 {
 		return nil
@@ -213,8 +221,8 @@ func captureFilesForRule(ctx context.Context, a *artist.Artist, ruleID string, r
 	case rule.RuleThumbExists, rule.RuleThumbSquare, rule.RuleThumbMinRes:
 		return captureImageFiles(ctx, a.Path, "thumb", r)
 
-	case rule.RuleFanartExists, rule.RuleFanartMinRes, rule.RuleFanartAspect:
-		return captureImageFiles(ctx, a.Path, "fanart", r)
+	// Fanart is deliberately absent: capturePreFixState routes the fanart
+	// rules to captureFanartFilesForUndo, which records their removals.
 
 	case rule.RuleLogoExists, rule.RuleLogoMinRes, rule.RuleLogoPadding:
 		return captureImageFiles(ctx, a.Path, "logo", r)
@@ -228,6 +236,67 @@ func captureFilesForRule(ctx context.Context, a *artist.Artist, ruleID string, r
 		// Directory rename is handled directly in capturePreFixState.
 		return nil
 	}
+}
+
+// captureFanartFilesForUndo captures the canonical fanart snapshots for an
+// undo. Unlike captureImageFiles, a file that does not exist yet (which the fix
+// creates and undo removes) reverts through the removal recorder, and an
+// existing file's revert clears the record of the bytes it puts back
+// (#3175 S2c).
+func (r *Router) captureFanartFilesForUndo(ctx context.Context, a *artist.Artist) *preFixState {
+	var names []string
+	if r.platformService != nil {
+		if profile, err := r.platformService.GetActive(ctx); err == nil && profile != nil {
+			names = profile.ImageNaming.NamesForType("fanart")
+		}
+	}
+	if len(names) == 0 {
+		names = img.FileNamesForType(img.DefaultFileNames, "fanart")
+	}
+
+	reverts := make([]rule.RevertFunc, 0, len(names))
+	for _, name := range names {
+		path := filepath.Join(a.Path, name)
+		snap, err := rule.CaptureFile(path)
+		if err != nil {
+			r.logger.Debug("undo: could not snapshot image file", "file", name, "error", err)
+			continue
+		}
+		if snap.Exists {
+			// Undo writes the captured bytes back: they are local again.
+			reverts = append(reverts, func(ctx context.Context) error {
+				if err := rule.FileRevert(snap)(ctx); err != nil {
+					return err
+				}
+				r.fanartRemovals.ClearFanartRemoval(ctx, a.ID, img.ContentHash(snap.Content))
+				return nil
+			})
+			continue
+		}
+		// The fix creates this file; undo removes it. Mark the delete intent
+		// first like every deliberate fanart delete (#2712), so a push in
+		// flight cannot write it back. An already-vanished file is a no-op.
+		reverts = append(reverts, func(ctx context.Context) error {
+			img.MarkDeleteIntent(a.Path, "fanart")
+			err := r.fanartRemovals.RemoveFanartRecorded(ctx, a.Path, a.ID, path, r.fileRemover.Remove, nil)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		})
+	}
+	if len(reverts) == 0 {
+		return nil
+	}
+	return &preFixState{revert: func(ctx context.Context) error {
+		var errs []error
+		for _, fn := range reverts {
+			if err := fn(ctx); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}}
 }
 
 // captureImageFiles captures snapshots for all canonical filenames of imageType
