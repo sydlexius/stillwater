@@ -81,6 +81,7 @@ specs = ["muted-text-contrast.spec.js"]
 
 # Specs in no rule: every page they load is in the FULL-only cluster above, so
 # only a change to the spec itself or one of its seeds selects them alone.
+# unruled: assign-mismatch-status.spec.js -- artist detail page and artwork modal, in the FULL-only cluster
 # unruled: base-path-filter-idiom.spec.js blast-radius.spec.js cheat-sheet.spec.js history-producer.spec.js -- pages only in the FULL-only cluster
 # unruled: compliance-filter-flyout-resync.spec.js dialog-input-focus.spec.js filter-flyout-contrast.spec.js -- pages only in the FULL-only cluster
 # unruled: fix-unavailable-badge.spec.js google-images-link.spec.js mobile-nav.spec.js modal-escape.spec.js -- pages only in the FULL-only cluster

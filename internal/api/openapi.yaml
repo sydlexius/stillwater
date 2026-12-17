@@ -2130,7 +2130,7 @@ components:
           description: >
             Proxy URL for the backdrop thumbnail. When sha256 is present the
             URL ends in ?sha256=<that digest>, so only the hashed image is
-            served (409 if the platform's list has changed). Without a digest
+            served (412 if the platform's list has changed). Without a digest
             the URL is plain and its response is not cacheable.
         sha256:
           type: string
@@ -16918,6 +16918,17 @@ paths:
     post:
       tags: [Images]
       summary: Assign a platform backdrop to a local fanart slot
+      description: >
+        Copies one backdrop from a connected Emby or Jellyfin server into a
+        local fanart slot. The sha256 field is required. Backdrops on the
+        server are addressed by position, so adding or removing one there
+        changes which picture sits at a given index; without the hash a caller
+        could copy a different image than the one it showed the user. Take the
+        sha256 from the platform-backdrops listing entry for the backdrop the
+        user saw. The image at platform_index is downloaded again and must hash
+        to that value. A request without a valid sha256 gets 400. A request
+        whose image no longer matches gets 412 and nothing is written; list the
+        backdrops again and retry with the new values.
       operationId: assignFanartSlot
       parameters:
         - name: id
@@ -16951,7 +16962,7 @@ paths:
                     Lowercase hex sha256 of the image the caller saw at
                     platform_index (the sha256 field of the platform-backdrops
                     listing). The image at that index is re-fetched and must
-                    hash to this value, otherwise nothing is written and 409 is
+                    hash to this value, otherwise nothing is written and 412 is
                     returned.
               required: [connection_id, platform_index, sha256]
       responses:
@@ -16983,16 +16994,21 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: >
-            Write blocked by the conflict ledger, or the image at
-            platform_index no longer matches sha256 (the server's images
-            changed; reload the listing). Nothing is written in either case.
+          description: Write blocked by the conflict ledger
           content:
             application/json:
               schema:
-                anyOf:
-                  - $ref: "#/components/schemas/ConflictWriteBlock"
-                  - $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/ConflictWriteBlock"
+        "412":
+          description: >
+            The image at platform_index no longer matches sha256 (the server's
+            images changed since the listing). Nothing is written: no file is
+            created or replaced and no platform is updated. List the backdrops
+            again and retry with the new values.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "502":
           description: Failed to download backdrop from platform
           content:
@@ -17113,7 +17129,7 @@ paths:
           description: >
             Lowercase hex sha256 the image at this index must have (the
             listing puts it in every thumbnail_url). Served only on a match,
-            otherwise 409. Omitted: served as is, but not cacheable.
+            otherwise 412. Omitted: served as is, but not cacheable.
           schema:
             type: string
             pattern: "^[0-9a-f]{64}$"
@@ -17138,7 +17154,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
-        "409":
+        "412":
           description: >
             The image now at this index does not match sha256; list again. No image bytes are sent.
           content:

@@ -27,6 +27,7 @@ import (
 	img "github.com/sydlexius/stillwater/internal/image"
 	"github.com/sydlexius/stillwater/internal/nfo"
 	"github.com/sydlexius/stillwater/internal/platform"
+	"github.com/sydlexius/stillwater/internal/publish"
 	"github.com/sydlexius/stillwater/internal/publish/publishtest"
 	"github.com/sydlexius/stillwater/internal/rule"
 )
@@ -322,7 +323,11 @@ func TestHandleFanartSlotAssign(t *testing.T) {
 // assignAgainstPeer drives the assign handler for slot 0 against a publishtest
 // Peer seeded with two distinct backdrops. It returns the response and the local
 // artist directory.
-func assignAgainstPeer(t *testing.T, body func(shown []byte) string, shiftPeer bool) (*httptest.ResponseRecorder, string, *publishtest.Peer) {
+//
+// Each setup hook runs after the artist exists and before the request is sent,
+// so a test can pre-seed the artist directory, mark the request as HTMX, or
+// install a blocking conflict gate.
+func assignAgainstPeer(t *testing.T, body func(shown []byte) string, shiftPeer bool, setup ...func(r *Router, dir string, req *http.Request)) (*httptest.ResponseRecorder, string, *publishtest.Peer) {
 	t.Helper()
 	pictureA := solidTestJPEG(t, color.RGBA{R: 255, A: 255})
 	pictureB := solidTestJPEG(t, color.RGBA{B: 255, A: 255})
@@ -355,6 +360,9 @@ func assignAgainstPeer(t *testing.T, body func(shown []byte) string, shiftPeer b
 	req.SetPathValue("slot", "0")
 	// A real translator, so the response carries the operator-facing text.
 	req = req.WithContext(testI18nCtx(t, req.Context()))
+	for _, hook := range setup {
+		hook(r, artistDir, req)
+	}
 	w := httptest.NewRecorder()
 	r.handleFanartSlotAssign(w, req)
 	return w, artistDir, peer
@@ -369,27 +377,83 @@ func bodyWithSHA(sha string) func([]byte) string {
 // bodyOfShown builds a body carrying the sha of the picture the operator saw.
 func bodyOfShown(shown []byte) string { return bodyWithSHA(sha256Hex(shown))(nil) }
 
-// A shifted peer index must be refused with 409 and leave the library untouched.
+// A shifted peer index must be refused with 412 (not 409, which means "writes
+// paused") and leave an existing fanart, the directory, and the peer untouched.
 func TestHandleFanartSlotAssign_ShiftedIndexRefused(t *testing.T) {
 	t.Parallel()
-	w, dir, _ := assignAgainstPeer(t, bodyOfShown, true)
-	if w.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	existing := []byte("existing fanart bytes")
+	seed := func(r *Router, dir string, req *http.Request) {
+		if err := os.WriteFile(filepath.Join(dir, "fanart.jpg"), existing, 0o644); err != nil {
+			t.Fatalf("seeding existing fanart: %v", err)
+		}
+		req.Header.Set("HX-Request", "true") // the panel sends it; no success header may leak
+		// The test router has no publisher, so a refused assign that synced to the
+		// platform anyway would go unseen: wire a real one so the peer log can show it.
+		r.platformService = platform.NewService(r.db)
+		r.publisher = publish.New(publish.Deps{
+			ArtistService:     r.artistService,
+			ConnectionService: r.connectionService,
+			PlatformService:   r.platformService,
+			ImageCacheDir:     r.imageCacheDir,
+			Logger:            r.logger,
+		})
+	}
+	w, dir, peer := assignAgainstPeer(t, bodyOfShown, true, seed)
+	if w.Code != http.StatusPreconditionFailed {
+		t.Fatalf("status = %d, want 412; body: %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	for _, h := range []string{"HX-Refresh", "HX-Trigger"} {
+		if v := w.Header().Get(h); v != "" {
+			t.Errorf("%s = %q on a refused assign, want it unset", h, v)
+		}
 	}
 	var resp map[string]string
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decoding 409 body: %v", err)
+		t.Fatalf("decoding 412 body: %v", err)
 	}
 	const want = "The images on the media server changed since this page loaded, so nothing was assigned. Reload the page and try again."
-	if resp["error"] != want {
-		t.Errorf("error = %q, want %q", resp["error"], want)
+	if len(resp) != 1 || resp["error"] != want {
+		t.Errorf("body = %v, want only error = %q", resp, want)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("reading artist dir: %v", err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("artist dir has %d entries after a refused assign, want 0", len(entries))
+	if len(entries) != 1 || entries[0].Name() != "fanart.jpg" {
+		t.Fatalf("artist dir = %v after a refused assign, want only the untouched fanart.jpg", entries)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "fanart.jpg")); !bytes.Equal(got, existing) {
+		t.Errorf("existing fanart changed to %q", got)
+	}
+	for _, rq := range peer.Requests() {
+		if rq.Method != http.MethodGet || rq.Mutated {
+			t.Errorf("peer saw %+v, want reads only", rq)
+		}
+	}
+}
+
+// A genuine paused-writes block keeps its structured 409, answered before any
+// platform call or write.
+func TestHandleFanartSlotAssign_WriteBlockStays409(t *testing.T) {
+	t.Parallel()
+	block := func(r *Router, _ string, _ *http.Request) {
+		d := conflict.NewBlockingForTest(testDiscardLogger())
+		r.conflictDetector = d
+		r.conflictGate = conflict.NewGate(d)
+	}
+	w, dir, peer := assignAgainstPeer(t, bodyOfShown, false, block)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	}
+	assertConflictWriteBlock(t, w.Body.Bytes())
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("artist dir has %d entries after a blocked assign, want 0", len(entries))
+	}
+	if reqs := peer.Requests(); len(reqs) != 0 {
+		t.Fatalf("peer received %+v, want no requests", reqs)
 	}
 }
 

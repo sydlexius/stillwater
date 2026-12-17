@@ -69,7 +69,7 @@ func (e thumbEnv) thumb(t *testing.T, target string) *httptest.ResponseRecorder 
 	return w
 }
 
-// After indices shift, the pre-shift URL must refuse (409, no-store, no bytes)
+// After indices shift, the pre-shift URL must refuse (412, no-store, no bytes)
 // rather than show B under A's tile, and the new listing must name a new URL.
 func TestPlatformBackdropThumbnail_ShiftedIndexIsRefused(t *testing.T) {
 	t.Parallel()
@@ -90,11 +90,11 @@ func TestPlatformBackdropThumbnail_ShiftedIndexIsRefused(t *testing.T) {
 	}
 
 	w := e.thumb(t, urlA) // the browser still holds, or replays, the old URL
-	if w.Code != http.StatusConflict || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("old URL: status=%d cache=%q, want 409 no-store", w.Code, w.Header().Get("Cache-Control"))
+	if w.Code != http.StatusPreconditionFailed || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("old URL: status=%d cache=%q, want 412 no-store", w.Code, w.Header().Get("Cache-Control"))
 	}
 	if bytes.Contains(w.Body.Bytes(), b) || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
-		t.Errorf("409 must be a JSON error without B's bytes; type=%q", w.Header().Get("Content-Type"))
+		t.Errorf("412 must be a JSON error without B's bytes; type=%q", w.Header().Get("Content-Type"))
 	}
 }
 
@@ -113,7 +113,7 @@ func TestPlatformBackdropThumbnail_DigestParameter(t *testing.T) {
 	}{
 		{"verified digest", "?sha256={0}", nil, http.StatusOK, "private, max-age=3600", true, true},
 		{"no digest is uncacheable", "", nil, http.StatusOK, "no-store", true, true},
-		{"changed after the listing", "?sha256={0}", func(e thumbEnv) { e.peer.OperatorDelete(0) }, http.StatusConflict, "no-store", false, true},
+		{"changed after the listing", "?sha256={0}", func(e thumbEnv) { e.peer.OperatorDelete(0) }, http.StatusPreconditionFailed, "no-store", false, true},
 		{"platform failure", "?sha256={0}", func(e thumbEnv) { e.peer.InjectFault(http.MethodGet, 0, 1) }, http.StatusBadGateway, "no-store", false, true},
 		{"empty digest", "?sha256=", nil, http.StatusBadRequest, "no-store", false, false},
 		{"uppercase hex", "?sha256=ABCDEF" + strings.Repeat("0", 58), nil, http.StatusBadRequest, "no-store", false, false},

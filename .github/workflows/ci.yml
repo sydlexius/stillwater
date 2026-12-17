@@ -686,6 +686,7 @@ jobs:
             shards: 5
             # ~177s of firefox test time (predicted: sum of per-file medians)
             specs: >-
+              tests/a11y/assign-mismatch-status.spec.js
               tests/a11y/google-images-link.spec.js
               tests/a11y/history-producer.spec.js
               tests/a11y/merge-extrafanart-report.spec.js
@@ -764,6 +765,7 @@ jobs:
             shards: 3
             # ~207s of chromium test time (predicted: sum of per-file medians)
             specs: >-
+              tests/a11y/assign-mismatch-status.spec.js
               tests/a11y/backdrop-perceptual.spec.js
               tests/a11y/filter-flyout-contrast.spec.js
               tests/a11y/google-images-link.spec.js

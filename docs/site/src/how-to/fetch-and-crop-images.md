@@ -124,15 +124,15 @@ To delete many at once:
 
 ### Assign a platform backdrop (API)
 
-Over the API, `POST /api/v1/artists/{id}/images/fanart/{slot}/assign` copies a backdrop from a connected Emby or Jellyfin server into a local fanart slot. The request body needs `connection_id`, `platform_index`, and `sha256`. The `sha256` is the hash of the image the caller was shown, and it is required. Get it from `GET /api/v1/artists/{id}/platform-backdrops`, which returns a `sha256` for each backdrop. Each backdrop's `thumbnail_url` ends in `?sha256=<that hash>`, so the image you display is the one that was hashed; if the server's list has changed, it answers `409` instead. Use the URL as given: without the parameter a thumbnail is never cached.
+Over the API, `POST /api/v1/artists/{id}/images/fanart/{slot}/assign` copies a backdrop from a connected Emby or Jellyfin server into a local fanart slot. The request body needs `connection_id`, `platform_index`, and `sha256`. The `sha256` is the hash of the image the caller was shown, and it is required. Get it from `GET /api/v1/artists/{id}/platform-backdrops`, which returns a `sha256` for each backdrop. Each backdrop's `thumbnail_url` ends in `?sha256=<that hash>`, so the image you display is the one that was hashed; if the server's list has changed, it answers `412` instead. Use the URL as given: without the parameter a thumbnail is never cached.
 
 The hash guards against a shifted index. Backdrops on the server are addressed by position, so adding or removing one there changes which picture sits at a given index. On assign, Stillwater downloads the image at `platform_index` again and compares it to `sha256`:
 
 - A missing `sha256`, or one that is not 64 lowercase hex characters, is rejected with `400`.
-- If the image at that index no longer matches, the request is refused with `409` and nothing is written. List the backdrops again and retry with the new values.
+- If the image at that index no longer matches, the request is refused with `412` (Precondition Failed) and nothing is written. The response body is a JSON object with an `error` message. List the backdrops again and retry with the new values. A `409` on this endpoint is a different case: it means image writes are paused, and its body describes the block.
 - If the server could not deliver an image when the list was built, that backdrop is listed with `sha256_unavailable: true` and no `sha256`. It cannot be assigned until a later listing succeeds.
 
-This is a breaking change for API callers that sent only `platform_index`: those requests now get `400`. The listing downloads every backdrop in full to hash it, so it can take a while for artists with many backdrops.
+This is a breaking change for API callers that sent only `platform_index`: those requests now get `400`. To fix one, call the backdrop listing first and send the `sha256` of the backdrop you chose along with `connection_id` and `platform_index`. The listing downloads every backdrop in full to hash it, so it can take a while for artists with many backdrops.
 
 ## Comparison view
 
