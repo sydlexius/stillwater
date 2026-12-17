@@ -376,11 +376,20 @@ func findTIFFDescription(tiff []byte) (string, error) {
 // It walks markers from SOI until SOS (start of scan), copying everything
 // except APP1 segments.
 func stripAPP1(data []byte) []byte {
+	out, _ := stripAPP1Scan(data)
+	return out
+}
+
+// stripAPP1Scan is stripAPP1 that also reports whether the walk reached the
+// start of scan with a well-formed segment chain, i.e. the file is not
+// truncated or malformed before its image data.
+func stripAPP1Scan(data []byte) ([]byte, bool) {
 	if len(data) < 2 || data[0] != 0xFF || data[1] != jpegSOI {
-		return data
+		return data, false
 	}
 
 	var out bytes.Buffer
+	sawScan := false
 	_, _ = out.Write(data[:2]) // SOI
 	pos := 2
 
@@ -396,6 +405,11 @@ func stripAPP1(data []byte) []byte {
 		// SOS: copy everything from here to end (compressed image data).
 		if markerType == jpegSOS {
 			_, _ = out.Write(data[pos:])
+			// Whole declared header plus at least one byte of scan data.
+			if pos+4 <= len(data) {
+				hdr := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+				sawScan = hdr >= 2 && pos+2+hdr < len(data)
+			}
 			break
 		}
 
@@ -427,7 +441,7 @@ func stripAPP1(data []byte) []byte {
 		pos += 2 + segLen
 	}
 
-	return out.Bytes()
+	return out.Bytes(), sawScan
 }
 
 // ---------------------------------------------------------------------------
@@ -668,4 +682,138 @@ func parseProvenanceFromBytes(data []byte) (*ExifMeta, error) {
 	}
 
 	return &meta, nil
+}
+
+// ---------------------------------------------------------------------------
+// Content digest without Stillwater's provenance tag
+// ---------------------------------------------------------------------------
+
+// ContentDigestWithoutProvenance returns the lowercase hex sha256 of data with
+// exactly the metadata InjectMeta writes (or replaces) removed: every JPEG APP1
+// segment, or every PNG ImageDescription tEXt chunk. Any other format gets its
+// plain sha256. A copy of a picture that Stillwater tagged on import and the
+// untagged original it came from therefore share a digest.
+//
+// orientation is the EXIF orientation (1-8, absent means 1) the JPEG carried
+// in the APP1 data that was removed, since that data can change how it
+// displays; 0 means it could not be determined (unreadable EXIF, or an XMP
+// segment that mentions an orientation). PNG and other formats report 1.
+//
+// A JPEG or PNG that is truncated or malformed returns an error and no digest,
+// so the remains of two broken files cannot compare equal. Pictures that decode
+// are not otherwise validated: callers have already decoded both sides.
+func ContentDigestWithoutProvenance(data []byte) (digest string, orientation int, err error) {
+	switch {
+	case len(data) >= 2 && data[0] == 0xFF && data[1] == jpegSOI:
+		stripped, ok := stripAPP1Scan(data)
+		if !ok {
+			return "", 0, fmt.Errorf("exif: malformed or truncated JPEG")
+		}
+		return ContentHash(stripped), jpegOrientation(data), nil
+	case len(data) >= len(pngSignature) && bytes.Equal(data[:len(pngSignature)], pngSignature):
+		stripped, err := stripPNGDescription(data)
+		if err != nil {
+			return "", 0, err
+		}
+		return ContentHash(stripped), 1, nil
+	}
+	return ContentHash(data), 1, nil
+}
+
+// stripPNGDescription returns data without ImageDescription tEXt chunks. The
+// chunk chain must be intact up to IEND.
+func stripPNGDescription(data []byte) ([]byte, error) {
+	out := bytes.NewBuffer(make([]byte, 0, len(data)))
+	_, _ = out.Write(pngSignature)
+	pos := len(pngSignature)
+	for pos+12 <= len(data) {
+		n := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		end := pos + 12 + n
+		if n < 0 || end > len(data) {
+			break
+		}
+		cType := string(data[pos+4 : pos+8])
+		if cType != "tEXt" || !isImageDescriptionChunk(data[pos+8:pos+8+n]) {
+			_, _ = out.Write(data[pos:end])
+		}
+		pos = end
+		if cType == "IEND" {
+			_, _ = out.Write(data[pos:])
+			return out.Bytes(), nil
+		}
+	}
+	return nil, fmt.Errorf("exif: malformed or truncated PNG")
+}
+
+// jpegOrientation reads the EXIF orientation from a JPEG's APP1 segments:
+// 1-8, or 0 when it cannot be determined (see ContentDigestWithoutProvenance).
+func jpegOrientation(data []byte) int {
+	orientation, exifSegments := 1, 0
+	for pos := 2; pos+4 <= len(data) && data[pos] == jpegMarkerPrefix && data[pos+1] != jpegSOS; {
+		if m := data[pos+1]; m == 0x00 || (m >= 0xD0 && m <= 0xD9) {
+			return 0 // standalone marker: no length field, the walk would lose its place
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos+2 : pos+4]))
+		if segLen < 2 || pos+2+segLen > len(data) {
+			return 0
+		}
+		payload := data[pos+4 : pos+2+segLen]
+		if data[pos+1] == jpegAPP1 {
+			switch {
+			case bytes.HasPrefix(payload, exifHeader):
+				exifSegments++
+				orientation = tiffOrientation(payload[len(exifHeader):])
+			case bytes.HasPrefix(payload, []byte("http://ns.adobe.com/")):
+				if bytes.Contains(payload, []byte("Orientation")) {
+					return 0 // XMP orientation: not parsed
+				}
+			default:
+				return 0 // an APP1 of a kind this does not understand
+			}
+		}
+		pos += 2 + segLen
+	}
+	if exifSegments > 1 {
+		return 0
+	}
+	return orientation
+}
+
+// tiffOrientation returns the orientation tag (0x0112) from IFD0 of TIFF data:
+// 1 when absent, 0 when the data is unreadable or the value is not 1-8.
+func tiffOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 0
+	}
+	var bo binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		return 0
+	}
+	ifd := int(bo.Uint32(tiff[4:8]))
+	if bo.Uint16(tiff[2:4]) != 42 || ifd < 8 || ifd+2 > len(tiff) {
+		return 0
+	}
+	count := int(bo.Uint16(tiff[ifd : ifd+2]))
+	for i := 0; i < count; i++ {
+		off := ifd + 2 + i*12
+		if off+12 > len(tiff) {
+			return 0
+		}
+		if bo.Uint16(tiff[off:off+2]) != 0x0112 {
+			continue
+		}
+		if bo.Uint16(tiff[off+2:off+4]) != 3 || bo.Uint32(tiff[off+4:off+8]) != 1 {
+			return 0
+		}
+		if v := int(bo.Uint16(tiff[off+8 : off+10])); v >= 1 && v <= 8 {
+			return v
+		}
+		return 0
+	}
+	return 1
 }

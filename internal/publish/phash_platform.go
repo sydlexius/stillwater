@@ -16,14 +16,16 @@
 // runs, index N denotes a different picture or nothing at all. Both the delete
 // and the restore therefore re-resolve the target by CONTENT every call.
 //
-// The match is PERCEPTUAL, at the removal's own tolerance, not byte equality.
-// Emby and Jellyfin re-encode an uploaded image, so the bytes read back never
-// equal the bytes written -- a stored byte hash would match nothing. That the
-// signal is fuzzy is exactly why the destructive direction fails closed: only
-// slots this pass phash-matched are ever deleted, a non-matching slot is never
-// touched, and a delete is not called successful on the platform's 2xx (both
-// peers silently ignore some writes) but only after the item is re-read and the
-// matching backdrop is confirmed GONE.
+// The NOMINATION is perceptual, at the removal's own tolerance, because a peer
+// may re-encode an uploaded image. That the signal is fuzzy is exactly why the
+// destructive direction fails closed and is decided by content: a backdrop is
+// deleted only if it is similar AND either its exact sha256, or its digest
+// without Stillwater's provenance tag with an equal known EXIF orientation, is
+// one the caller approved (the files just quarantined). A look-alike outside
+// that set is left on the server and reported, never guessed at. A delete
+// is not called successful on the platform's 2xx (both peers silently ignore
+// some writes) but only after the item is re-read and the approved copy is
+// confirmed GONE.
 package publish
 
 import (
@@ -133,25 +135,60 @@ func (p *Publisher) LockBackdropTarget(connectionID, platformArtistID string) fu
 	return p.lockPhashTarget(connectionID, platformArtistID)
 }
 
-// matchingBackdropIndices reads every backdrop for the item, perceptually
-// hashes it, and returns the indices within tolerance of want, sorted
-// DESCENDING so a caller deleting them does not shift the ordinals of the ones
-// it has not deleted yet.
+// serverBackdrop is one similar backdrop: its slot at read time (an address for
+// THIS read only, stale once the server changes), the sha256 of its bytes, and
+// its digest and EXIF orientation without Stillwater's provenance tag (NoTag is
+// empty, so it never matches, when the file is malformed).
+type serverBackdrop struct {
+	Index       int
+	SHA256      string
+	NoTag       string
+	Orientation int
+}
+
+// ApprovedBackdropContent is the positive allow-list for a server delete: the
+// content of files already in quarantine. A server copy is approved when its
+// exact sha256 is in Exact, or its digest without Stillwater's provenance tag
+// is in NoTag AND it has the same EXIF orientation as that quarantined file
+// (Stillwater tags the files it imports from a server, so the server's own copy
+// never has the quarantined file's sha256). A zero value approves nothing.
+type ApprovedBackdropContent struct {
+	Exact map[string]struct{}
+	NoTag map[TagFreeContent]struct{}
+}
+
+// TagFreeContent is a picture's digest without Stillwater's provenance tag and
+// its EXIF orientation (1-8). A set of these, not a map, so two quarantined files
+// that share a digest but differ in orientation both count.
+type TagFreeContent struct {
+	Digest      string
+	Orientation int
+}
+
+// approves is the one place a server copy is checked against the allow-list, as
+// positive membership on both sides. Orientation 0 (unknown) never approves.
+func (a ApprovedBackdropContent) approves(c serverBackdrop) bool {
+	if c.SHA256 != "" {
+		if _, ok := a.Exact[c.SHA256]; ok {
+			return true
+		}
+	}
+	if c.NoTag == "" || c.Orientation == 0 {
+		return false
+	}
+	_, ok := a.NoTag[TagFreeContent{Digest: c.NoTag, Orientation: c.Orientation}]
+	return ok
+}
+
+// similarBackdrops reads every backdrop for the item ONCE and returns those
+// perceptually within tolerance of want, with the sha256 of the bytes read,
+// sorted DESCENDING by index so deleting them does not shift the ones not yet
+// deleted.
 //
-// A backdrop that cannot be decoded/hashed is SKIPPED, never matched: we cannot
-// prove it is the polluted picture, and a delete must never rest on a slot we
-// could not read. A fetch error, by contrast, aborts -- a blind spot in the
-// backdrop set could hide the very copy we are trying to remove, and continuing
-// past it would let a delete "succeed" while the pollution survives unseen.
-//
-// Takes connection.BackdropReader rather than the wider phashPlatformClient:
-// the body below only ever calls GetArtistDetail/GetArtistBackdrop, and the
-// narrower parameter lets a second caller (resolveFanartReplaceTarget, #3125
-// F3) reuse this comparator through a client that does NOT implement
-// IndexedImageDeleter, without a needless capability requirement. Every
-// existing phashPlatformClient argument still satisfies this: the interface
-// embeds BackdropReader.
-func matchingBackdropIndices(ctx context.Context, client connection.BackdropReader, platformArtistID string, want uint64, tolerance float64) ([]int, error) {
+// A backdrop that cannot be decoded is SKIPPED, never matched: a delete must
+// never rest on a slot we could not read. A fetch error aborts: a blind spot
+// could hide the very copy we are looking for.
+func similarBackdrops(ctx context.Context, client connection.BackdropReader, platformArtistID string, want uint64, tolerance float64) ([]serverBackdrop, error) {
 	if err := validPHashTolerance(tolerance); err != nil {
 		return nil, err
 	}
@@ -159,7 +196,7 @@ func matchingBackdropIndices(ctx context.Context, client connection.BackdropRead
 	if err != nil {
 		return nil, fmt.Errorf("fetching artist detail: %w", err)
 	}
-	var matches []int
+	var matches []serverBackdrop
 	for i := 0; i < detail.BackdropCount; i++ {
 		data, _, fErr := client.GetArtistBackdrop(ctx, platformArtistID, i)
 		if fErr != nil {
@@ -170,11 +207,27 @@ func matchingBackdropIndices(ctx context.Context, client connection.BackdropRead
 			continue // undecodable slot: cannot prove a match, so never delete it
 		}
 		if image.Similarity(want, got) >= tolerance {
-			matches = append(matches, i)
+			c := serverBackdrop{Index: i, SHA256: image.ContentHash(data)}
+			c.NoTag, c.Orientation, _ = image.ContentDigestWithoutProvenance(data) // error: NoTag stays empty
+			matches = append(matches, c)
 		}
 	}
-	sort.Sort(sort.Reverse(sort.IntSlice(matches)))
+	sort.Slice(matches, func(a, b int) bool { return matches[a].Index > matches[b].Index })
 	return matches, nil
+}
+
+// matchingBackdropIndices is similarBackdrops reduced to the indices, for the
+// read-only callers (restore's already-present check) that never delete.
+func matchingBackdropIndices(ctx context.Context, client connection.BackdropReader, platformArtistID string, want uint64, tolerance float64) ([]int, error) {
+	copies, err := similarBackdrops(ctx, client, platformArtistID, want, tolerance)
+	if err != nil {
+		return nil, err
+	}
+	var idx []int
+	for _, c := range copies {
+		idx = append(idx, c.Index)
+	}
+	return idx, nil
 }
 
 // Fixed, client-safe failure texts. A platform error body is peer-controlled
@@ -188,6 +241,7 @@ const (
 	MsgDeleteFailed       = "the delete failed"
 	MsgDeleteIgnored      = "the server accepted the delete but the picture is still there"
 	MsgDeleteUnverified   = "the delete could not be verified"
+	MsgDeleteChanged      = "the server's pictures changed during the delete, so nothing more was deleted"
 	MsgUploadFailed       = "the upload failed"
 	MsgUploadIgnored      = "the server accepted the upload but the picture is not there"
 	MsgUploadUnverified   = "the upload could not be verified"
@@ -213,59 +267,135 @@ func failureMessage(err error, fallback string) string {
 	return fallback
 }
 
-// deletePollutedBackdrops removes every backdrop on the item whose perceptual
-// hash is within tolerance of want, high-index-first, then re-reads the item
-// and CONFIRMS none survives.
+// backdropDeleteOutcome is what one item's delete pass did.
+type backdropDeleteOutcome struct {
+	// Removed counts CONFIRMED removals only (approved copies before minus
+	// after a re-read, never below 0); an ignored DELETE counts 0.
+	Removed int
+	// Accepted is true once any DELETE was accepted: the caller records a
+	// restore target on that, not on the count.
+	Accepted bool
+	// Left is the sha256 of each similar, unapproved backdrop that stays.
+	Left []string
+}
+
+// deletePollutedBackdrops removes from the item every backdrop that is
+// perceptually within tolerance of want AND whose content is approved,
+// high-index-first, then re-reads the item and CONFIRMS no approved copy
+// survives.
 //
-// removed counts CONFIRMED removals only: matches before minus matches still
-// present after the re-read (never below 0), so a server that accepts a DELETE
-// and ignores it counts 0. It is computed after a mid-way DELETE error too, so
-// a genuine partial removal is counted; if the re-read itself fails nothing is
-// confirmed and removed is 0. accepted is separate and deliberately
-// conservative: true whenever at least one DELETE was accepted, because the
-// caller records a restore target on that, not on the count.
+// THE PREDICATE IS A POSITIVE ALLOW-LIST. Similarity only nominates a
+// candidate; the content decides: the exact sha256, or the tag-free digest with
+// an equal known orientation (ApprovedBackdropContent.approves). A look-alike
+// that is neither is never deleted and comes back in Left. A zero approved
+// value therefore deletes nothing.
 //
-// No match is not a failure: it means the pollution is already gone from this
-// peer (never synced, or removed by a prior run), which makes the operation
-// idempotent and safe to retry.
+// INDEX SAFETY. An index is valid only for the read that produced it: the peer
+// re-indexes after every delete, including an operator's own in its UI. So just
+// before each DELETE the slot is read again and its sha256 must still equal the
+// approved one. If not, nothing is deleted at that index; the item is listed
+// once more and the pass continues from the fresh list. A second change, or any
+// read error, stops the pass with nothing further deleted. The API has no
+// delete-if-unchanged call, so one round trip remains between that re-read and
+// the DELETE.
 //
-// VERIFY-BY-REFETCH is the crux. The platform returning 2xx on the DELETE does
-// not prove the image is gone -- Emby and Jellyfin silently ignore some writes
-// (documented on emby.Client.GetArtistPath). So after the deletes, the item is
-// re-read: any surviving match is returned as an error, never swallowed as
-// success. The caller must treat the polluted backdrop as still live until this
-// returns nil.
-func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, platformArtistID string, want uint64, tolerance float64) (removed int, accepted bool, err error) {
-	matches, err := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
+// VERIFY-BY-REFETCH: a 2xx on the DELETE is not proof (Emby and Jellyfin
+// silently ignore some writes), so the item is re-read and any surviving
+// approved copy is an error. Removed counts only confirmed removals, also after
+// a mid-way DELETE error; if the re-read fails it is 0. No candidate is not a
+// failure: the copy is already gone, so a retry is safe.
+func deletePollutedBackdrops(ctx context.Context, client phashPlatformClient, platformArtistID string, want uint64, tolerance float64, approved ApprovedBackdropContent) (backdropDeleteOutcome, error) {
+	var out backdropDeleteOutcome
+	copies, err := similarBackdrops(ctx, client, platformArtistID, want, tolerance)
 	if err != nil {
-		return 0, false, err
+		return out, err
 	}
-	if len(matches) == 0 {
-		return 0, false, nil
+	doomed, left := splitApproved(copies, approved)
+	out.Left = left
+	if len(doomed) == 0 {
+		return out, nil
 	}
+	// before is the number of approved copies in the latest listing and deleted
+	// the delete calls issued since it; confirmed is what earlier listings already
+	// proved removed. Each listing is judged against its own baseline, so a
+	// re-list neither inflates the count (an ignored delete is not a removal)
+	// nor discards removals made before it.
+	before := len(doomed)
+	deleted, confirmed := 0, 0
+	relisted := false
 	var delErr error
-	for _, idx := range matches { // descending: earlier deletes never shift a later index
-		if e := client.DeleteImageAtIndex(ctx, platformArtistID, "fanart", idx); e != nil {
-			delErr = fmt.Errorf("deleting backdrop %d: %w", idx, e)
+	for len(doomed) > 0 { // descending: earlier deletes never shift a later index
+		c := doomed[0]
+		data, _, fErr := client.GetArtistBackdrop(ctx, platformArtistID, c.Index)
+		if fErr != nil {
+			delErr = fmt.Errorf("re-reading backdrop %d before deleting it: %w", c.Index, fErr)
 			break
 		}
-		accepted = true
+		if image.ContentHash(data) != c.SHA256 {
+			// The server's list moved since it was read (an operator deleting in
+			// the media server's own UI re-indexes it). Nothing is deleted on a
+			// stale index. Look again once and carry on from the fresh list; a
+			// second move means the list is not holding still, so stop.
+			if relisted {
+				delErr = &opFailure{MsgDeleteChanged, fmt.Errorf("backdrop %d no longer holds the approved bytes; the server's list keeps changing", c.Index)}
+				break
+			}
+			relisted = true
+			fresh, lErr := similarBackdrops(ctx, client, platformArtistID, want, tolerance)
+			if lErr != nil {
+				delErr = fmt.Errorf("re-listing backdrops after the server's list changed: %w", lErr)
+				break
+			}
+			doomed, out.Left = splitApproved(fresh, approved)
+			confirmed += min(deleted, max(before-len(doomed), 0))
+			before, deleted = len(doomed), 0
+			continue
+		}
+		if e := client.DeleteImageAtIndex(ctx, platformArtistID, "fanart", c.Index); e != nil {
+			delErr = fmt.Errorf("deleting backdrop %d: %w", c.Index, e)
+			break
+		}
+		out.Accepted = true
+		deleted++
+		doomed = doomed[1:]
 	}
-	if !accepted {
-		return 0, false, delErr
+	if !out.Accepted {
+		return out, delErr
 	}
-	remaining, rErr := matchingBackdropIndices(ctx, client, platformArtistID, want, tolerance)
+	after, rErr := similarBackdrops(ctx, client, platformArtistID, want, tolerance)
 	if rErr != nil {
-		return 0, true, &opFailure{MsgDeleteUnverified, errors.Join(delErr, fmt.Errorf("verifying backdrop removal: %w", rErr))}
+		return out, &opFailure{MsgDeleteUnverified, errors.Join(delErr, fmt.Errorf("verifying backdrop removal: %w", rErr))}
 	}
-	removed = max(len(matches)-len(remaining), 0)
+	// Left comes from this last read, so a look-alike that arrived during the pass
+	// is reported. Within each listing, Removed can never exceed the delete calls
+	// issued since it, so a re-list after an ignored delete cannot count it.
+	var remaining []serverBackdrop
+	remaining, out.Left = splitApproved(after, approved)
+	out.Removed = confirmed + min(deleted, max(before-len(remaining), 0))
 	if delErr != nil {
-		return removed, true, delErr
+		return out, delErr
 	}
 	if len(remaining) > 0 {
-		return removed, true, &opFailure{MsgDeleteIgnored, fmt.Errorf("%d matching backdrop(s) remain after the delete(s) were accepted; the platform ignored them", len(remaining))}
+		return out, &opFailure{MsgDeleteIgnored, fmt.Errorf("%d approved backdrop(s) remain after the delete(s) were accepted; the platform ignored them", len(remaining))}
 	}
-	return removed, true, nil
+	return out, nil
+}
+
+// splitApproved partitions similar backdrops into the approved ones (same
+// order) and the deduplicated digests of the rest.
+func splitApproved(copies []serverBackdrop, approved ApprovedBackdropContent) (doomed []serverBackdrop, left []string) {
+	seen := make(map[string]struct{})
+	for _, c := range copies {
+		if approved.approves(c) {
+			doomed = append(doomed, c)
+			continue
+		}
+		if _, dup := seen[c.SHA256]; !dup {
+			seen[c.SHA256] = struct{}{}
+			left = append(left, c.SHA256)
+		}
+	}
+	return doomed, left
 }
 
 // restoreBackdrop re-uploads data as a NEW backdrop on the item when no
@@ -672,23 +802,42 @@ type PlatformBackdropOpFailure struct {
 // exact set to record on the quarantine entry so a later restore knows where to
 // put the picture back. A connection where nothing matched is NOT a target:
 // there is nothing there to restore into.
+//
+// Left lists the similar server backdrops that were deliberately NOT deleted
+// because their content (exact sha256, or tag-free digest with equal known
+// orientation) was not approved. They are reported, not hidden:
+// a caller can see them and decide. It is neither a failure nor a deletion.
 type PlatformBackdropDeleteResult struct {
 	Targets  []image.RepairPlatformTarget
 	Deleted  int
 	Failures []PlatformBackdropOpFailure
+	Left     []PlatformBackdropLeft
 }
 
-// DeletePollutedBackdropOnPlatforms removes the backdrop whose perceptual hash
-// is phashHex, at the removal's tolerance, from every enabled, healthy,
-// image-write-enabled platform the artist is mapped to, and returns the items
-// it was deleted from.
+// PlatformBackdropLeft is one similar backdrop kept on one connection's server.
+type PlatformBackdropLeft struct {
+	ConnectionID string
+	SHA256       string
+}
+
+// DeletePollutedBackdropOnPlatforms removes a backdrop from every enabled,
+// healthy, image-write-enabled platform the artist is mapped to, and returns
+// the items it was deleted from. A server backdrop is deleted only if it is
+// similar to phashHex (at the removal's tolerance) AND its content, read fresh
+// under the target lock, is approved (see ApprovedBackdropContent). Similar
+// copies outside that set stay and come back in Result.Left. A zero value
+// deletes nothing; it never means "no constraint".
+//
+// Every approved digest must be of a file already in quarantine. A restore
+// re-uploads that file, so the picture returns, but not the server copy's own
+// metadata.
 //
 // Per-connection failures are collected, not fatal to the batch: one peer being
 // unreachable must not strand the pollution on the others. The caller (the
 // remediation pipeline) records result.Targets on the quarantine entry and
 // decides how to treat result.Failures -- the on-disk quarantine already holds
 // the bytes, so a failed platform delete is recoverable, not lost data.
-func (p *Publisher) DeletePollutedBackdropOnPlatforms(ctx context.Context, artistID, phashHex string, tolerance float64) (PlatformBackdropDeleteResult, error) {
+func (p *Publisher) DeletePollutedBackdropOnPlatforms(ctx context.Context, artistID, phashHex string, tolerance float64, approved ApprovedBackdropContent) (PlatformBackdropDeleteResult, error) {
 	var result PlatformBackdropDeleteResult
 	if p == nil || p.artistService == nil || p.connectionService == nil {
 		return result, fmt.Errorf("delete polluted backdrop on platforms: publisher not fully wired")
@@ -726,8 +875,12 @@ func (p *Publisher) DeletePollutedBackdropOnPlatforms(ctx context.Context, artis
 			continue
 		}
 		unlock := p.lockPhashTarget(pid.ConnectionID, pid.PlatformArtistID)
-		removed, accepted, delErr := deletePollutedBackdrops(ctx, client, pid.PlatformArtistID, want, tolerance)
+		out, delErr := deletePollutedBackdrops(ctx, client, pid.PlatformArtistID, want, tolerance, approved)
 		unlock()
+		removed, accepted := out.Removed, out.Accepted
+		for _, sha := range out.Left {
+			result.Left = append(result.Left, PlatformBackdropLeft{ConnectionID: pid.ConnectionID, SHA256: sha})
+		}
 		// Count only CONFIRMED removals, but record the restore target whenever
 		// at least one DELETE was ACCEPTED -- the conservative direction. A
 		// partial multi-delete that removed slot A and then failed on slot B has

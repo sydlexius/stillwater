@@ -257,6 +257,16 @@ func (f *fakePhashClient) hasMatch(t *testing.T, want uint64) bool {
 
 const testTolerance = 0.85
 
+// approveOf builds the sha256 allow-set a back-out passes to the platform
+// delete: the digests of the given picture bytes.
+func approveOf(pictures ...[]byte) ApprovedBackdropContent {
+	set := make(map[string]struct{}, len(pictures))
+	for _, b := range pictures {
+		set[image.ContentHash(b)] = struct{}{}
+	}
+	return ApprovedBackdropContent{Exact: set}
+}
+
 // --- deletePollutedBackdrops ------------------------------------------------
 
 func TestDeletePollutedBackdrops_RemovesMatchAndVerifiesGone(t *testing.T) {
@@ -272,7 +282,8 @@ func TestDeletePollutedBackdrops_RemovesMatchAndVerifiesGone(t *testing.T) {
 	f := &fakePhashClient{backdrops: [][]byte{b0, polluted, b2, polluted}}
 	want := phashOf(t, polluted)
 
-	deleted, _, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
+	out, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance, approveOf(polluted))
+	deleted := out.Removed
 	if err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -302,7 +313,8 @@ func TestDeletePollutedBackdrops_NoMatchIsIdempotentNoop(t *testing.T) {
 	assertDistinct(t, polluted, b0, b2)
 
 	f := &fakePhashClient{backdrops: [][]byte{b0, b2}}
-	deleted, _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, polluted), testTolerance)
+	out, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, polluted), testTolerance, approveOf(polluted))
+	deleted := out.Removed
 	if err != nil {
 		t.Fatalf("delete: %v", err)
 	}
@@ -332,7 +344,7 @@ func TestDeletePollutedBackdrops_VerifyCatchesSilentIgnore(t *testing.T) {
 	f := &fakePhashClient{backdrops: [][]byte{b0, polluted}, ignoreDeletes: true}
 	want := phashOf(t, polluted)
 
-	_, _, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance)
+	_, err := deletePollutedBackdrops(context.Background(), f, "p1", want, testTolerance, approveOf(polluted))
 	if err == nil {
 		t.Fatal("want error when the platform ignored the delete, got nil")
 	}
@@ -349,7 +361,7 @@ func TestDeletePollutedBackdrops_RejectsBadTolerance(t *testing.T) {
 	// un-remediated library. validPHashTolerance's math.IsNaN guard must reject
 	// it here before any platform IO.
 	for _, tol := range []float64{0, -0.1, 1.5, math.NaN()} {
-		if _, _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, bandJPEG(t, 32)), tol); err == nil {
+		if _, err := deletePollutedBackdrops(context.Background(), f, "p1", phashOf(t, bandJPEG(t, 32)), tol, approveOf(bandJPEG(t, 32))); err == nil {
 			t.Errorf("tolerance %v: want error, got nil", tol)
 		}
 	}
@@ -502,11 +514,11 @@ func twoEmbyConnPublisher() *Publisher {
 // must both error rather than panic.
 func TestDeletePollutedBackdropOnPlatforms_NilWiring(t *testing.T) {
 	var nilP *Publisher
-	if _, err := nilP.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(0), testTolerance); err == nil {
+	if _, err := nilP.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(0), testTolerance, ApprovedBackdropContent{}); err == nil {
 		t.Fatal("nil publisher: want error, got nil")
 	}
 	p := New(Deps{Logger: silentLogger()})
-	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(0), testTolerance); err == nil {
+	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(0), testTolerance, ApprovedBackdropContent{}); err == nil {
 		t.Fatal("unwired publisher: want error, got nil")
 	}
 }
@@ -519,7 +531,7 @@ func TestDeletePollutedBackdropOnPlatforms_BadHashHexReturnsError(t *testing.T) 
 	withFakePhashClient(t, f)
 	p := oneEmbyPublisher()
 
-	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", "not-a-valid-hex-hash", testTolerance); err == nil {
+	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", "not-a-valid-hex-hash", testTolerance, ApprovedBackdropContent{}); err == nil {
 		t.Fatal("want error on unparsable phash, got nil")
 	}
 	if len(f.deletes) != 0 {
@@ -535,7 +547,7 @@ func TestDeletePollutedBackdropOnPlatforms_GetPlatformIDsErrorReturnsError(t *te
 	conns := &fakeConnectionGetter{conns: map[string]*connection.Connection{}}
 	p := New(Deps{ArtistService: artistLister, ArtistLister: artistLister, ConnectionService: conns, Logger: silentLogger()})
 
-	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, bandJPEG(t, 32))), testTolerance); err == nil {
+	if _, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, bandJPEG(t, 32))), testTolerance, approveOf(bandJPEG(t, 32))); err == nil {
 		t.Fatal("want error when loading platform ids fails, got nil")
 	}
 }
@@ -568,7 +580,7 @@ func TestDeletePollutedBackdropOnPlatforms_GetByIDErrorIsFailureBatchContinues(t
 	f := &fakePhashClient{backdrops: [][]byte{b0, polluted}}
 	withFakePhashClient(t, f)
 
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance, approveOf(polluted))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}
@@ -598,7 +610,7 @@ func TestDeletePollutedBackdropOnPlatforms_UnsupportedTypeSkipsNotPanics(t *test
 	}}
 	p := New(Deps{ArtistService: artistLister, ArtistLister: artistLister, ConnectionService: conns, Logger: silentLogger()})
 
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, bandJPEG(t, 32))), testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, bandJPEG(t, 32))), testTolerance, approveOf(bandJPEG(t, 32)))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}
@@ -623,7 +635,7 @@ func TestDeletePollutedBackdropOnPlatforms_DeleteErrorIsFailureBatchContinues(t 
 	p := twoEmbyConnPublisher()
 
 	want := image.HashHex(phashOf(t, polluted))
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", want, testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", want, testTolerance, approveOf(polluted))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}
@@ -671,7 +683,7 @@ func TestDeletePollutedBackdropOnPlatforms_PartialDeleteRecordsTargetForRestore(
 	withFakePhashClient(t, f)
 	p := oneEmbyPublisher()
 
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance, approveOf(polluted))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}
@@ -722,7 +734,7 @@ func TestDeletePollutedBackdropOnPlatforms_ConcurrentSameTargetDeletesOnce(t *te
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", want, testTolerance)
+			_, _ = p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", want, testTolerance, approveOf(polluted))
 		}()
 	}
 	wg.Wait()
@@ -964,7 +976,7 @@ func TestDeletePollutedBackdropOnPlatforms_RecordsTarget(t *testing.T) {
 	withFakePhashClient(t, f)
 	p := oneEmbyPublisher()
 
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance, approveOf(polluted))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}
@@ -990,7 +1002,7 @@ func TestDeletePollutedBackdropOnPlatforms_NoMatchRecordsNoTarget(t *testing.T) 
 	withFakePhashClient(t, f)
 	p := oneEmbyPublisher()
 
-	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance)
+	res, err := p.DeletePollutedBackdropOnPlatforms(context.Background(), "a1", image.HashHex(phashOf(t, polluted)), testTolerance, approveOf(polluted))
 	if err != nil {
 		t.Fatalf("delete on platforms: %v", err)
 	}

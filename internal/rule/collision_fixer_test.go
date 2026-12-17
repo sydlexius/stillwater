@@ -124,6 +124,27 @@ func TestCollisionFixer_Fix_PlatformFailuresAreReported(t *testing.T) {
 	}
 }
 
+// A look-alike left on a server is not a failure but is still said, by count only.
+func TestCollisionFixer_Fix_PlatformLeftIsReported(t *testing.T) {
+	rem := &fakeCollisionRemediator{result: PHashRemediateResult{
+		OpID: "op-9", SlotsRemoved: 1,
+		PlatformLeft: []PHashPlatformLeft{{ArtistID: "a1", ConnectionID: "c1", SHA256: "abc"}},
+	}}
+	f := NewCrossArtistBackdropCollisionFixer(slog.Default())
+	f.SetRemediator(rem)
+
+	res, err := f.Fix(context.Background(), &artist.Artist{ID: "a1"}, &Violation{RuleID: RuleCrossArtistBackdropCollision})
+	if err != nil {
+		t.Fatalf("Fix returned error: %v", err)
+	}
+	if !strings.Contains(res.Message, "1 similar picture(s) on media servers were left in place because their content could not be verified against the quarantined files") {
+		t.Errorf("message does not mention the left picture: %q", res.Message)
+	}
+	if strings.Contains(res.Message, "abc") || strings.Contains(res.Message, "c1") {
+		t.Errorf("message leaks the digest or connection id: %q", res.Message)
+	}
+}
+
 func TestCollisionFixer_Fix_ZeroRemoved_IsTerminalDismissed(t *testing.T) {
 	rem := &fakeCollisionRemediator{result: PHashRemediateResult{OpID: "op-0", SlotsRemoved: 0}}
 	f := NewCrossArtistBackdropCollisionFixer(slog.Default())

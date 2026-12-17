@@ -191,8 +191,8 @@ func decodePHashBody(w http.ResponseWriter, req *http.Request, dst any) bool {
 }
 
 // handlePHashMismatchRemediate backs out cross-artist backdrop pollution:
-// quarantines the flagged bytes, removes them locally, and deletes the mirrored
-// copy from connected platforms. POST
+// quarantines the flagged bytes, removes them locally, and deletes the verified
+// mirrored copy from connected platforms. POST
 // {basePath}/api/v1/reports/phash-mismatch/remediate. Admin-gated; singleton.
 func (r *Router) handlePHashMismatchRemediate(w http.ResponseWriter, req *http.Request) {
 	if !r.requireForeignAdmin(w, req) {

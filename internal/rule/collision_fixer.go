@@ -97,6 +97,11 @@ func (f *CrossArtistBackdropCollisionFixer) Fix(ctx context.Context, a *artist.A
 	if n := len(res.PlatformFailures); n > 0 {
 		msg += fmt.Sprintf(". The local copy was removed, but media servers may still hold the picture (%d platform step(s) did not complete)", n)
 	}
+	// A look-alike server copy that was left alone is not a failure, but the
+	// picture may still be there, so say so (count only).
+	if n := len(res.PlatformLeft); n > 0 {
+		msg += fmt.Sprintf(". %d similar picture(s) on media servers were left in place because their content could not be verified against the quarantined files", n)
+	}
 	f.logger.Info("cross-artist backdrop collision fix",
 		slog.String("artist_id", a.ID),
 		slog.Bool("fixed", fixed),

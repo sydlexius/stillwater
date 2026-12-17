@@ -96,6 +96,7 @@ import (
 
 	"github.com/sydlexius/stillwater/internal/artist"
 	img "github.com/sydlexius/stillwater/internal/image"
+	"github.com/sydlexius/stillwater/internal/publish"
 )
 
 // newRepairOpID mints an id for one back-out operation. A UUID's canonical
@@ -193,6 +194,15 @@ type PHashPlatformFailure struct {
 	Error string `json:"error"`
 }
 
+// PHashPlatformLeft is one media-server backdrop kept although it looks like a
+// removed picture. Deduplicated per artist, connection and digest.
+type PHashPlatformLeft struct {
+	ArtistID     string `json:"artist_id"`
+	ConnectionID string `json:"connection_id"`
+	// SHA256 is the lowercase hex sha256 of the server copy's bytes.
+	SHA256 string `json:"sha256"`
+}
+
 // PHashSlotOutcome is one slot's fate, for the audit trail and the response.
 type PHashSlotOutcome struct {
 	ArtistID   string  `json:"artist_id"`
@@ -245,6 +255,12 @@ type PHashRemediateResult struct {
 	// non-empty PlatformFailures means "removed locally, still on the server".
 	PlatformDeleted  int                    `json:"platform_deleted"`
 	PlatformFailures []PHashPlatformFailure `json:"platform_failures,omitempty"`
+
+	// PlatformLeft lists media-server backdrops that look like a removed
+	// picture but were NOT deleted, because their content could not be verified
+	// against the files quarantined in this run (a different picture, or a
+	// quarantined file that is missing or damaged). Not a failure: the safeguard working.
+	PlatformLeft []PHashPlatformLeft `json:"platform_left,omitempty"`
 
 	Outcomes []PHashSlotOutcome `json:"outcomes"`
 }
@@ -632,7 +648,7 @@ func (p *Pipeline) remediateArtistPHash(
 	// removal: the platform match is perceptual (fuzzy) and must never authorize
 	// a delete on its own -- the local, byte-exact removal is what licenses
 	// removing the mirrored copy.
-	p.deleteRemovedSlotsOnPlatforms(ctx, a, opID, tolerance, removedEntries, result)
+	p.deleteRemovedSlotsOnPlatforms(ctx, a, opID, tolerance, removedEntries, confirmed, result)
 
 	// Resolve across every configured convention, not the single primary this
 	// operation renumbered under: the resync feeds a count the operator sees,
@@ -680,17 +696,46 @@ func (p *Pipeline) remediateArtistPHash(
 // PlatformFailures) so the API reports them instead of staying log-only. Each slot is re-resolved on the platform by its content hash
 // (the recorded ordinal is stale by construction); DeletePollutedBackdropOnPlatforms
 // owns that resolution.
-func (p *Pipeline) deleteRemovedSlotsOnPlatforms(ctx context.Context, a *artist.Artist, opID string, tolerance float64, quarantined []img.RepairEntry, result *PHashRemediateResult) {
+func (p *Pipeline) deleteRemovedSlotsOnPlatforms(ctx context.Context, a *artist.Artist, opID string, tolerance float64, quarantined []img.RepairEntry, confirmed map[int]string, result *PHashRemediateResult) {
 	if p.publisher == nil {
 		return
 	}
+	// removed is the server-delete allow-list: the content of the files
+	// quarantined and removed in THIS run for this artist, nothing else. A server
+	// copy with other content is left and reported, because a restore re-uploads
+	// only quarantined files and anything else would be lost. An entry counts
+	// ONLY if its quarantined bytes can be read back and still hash to the
+	// verified sha256; a missing or damaged quarantine file approves nothing,
+	// because the server copy may be the last one left. Exact is that sha256. NoTag
+	// adds the digest without Stillwater's provenance tag (with the file's EXIF
+	// orientation), so an imported picture's tagged local copy matches its
+	// untagged server original.
+	removed := publish.ApprovedBackdropContent{Exact: map[string]struct{}{}, NoTag: map[publish.TagFreeContent]struct{}{}}
+	for i := range quarantined {
+		sha := confirmed[quarantined[i].SlotIndex]
+		if sha == "" {
+			continue
+		}
+		data, err := img.RepairEntryBytes(ctx, a.Path, opID, quarantined[i])
+		if err != nil || img.ContentHash(data) != sha {
+			p.logger.Warn("phash back-out: quarantined copy is missing or changed; its server copies are left in place",
+				slog.String("op_id", opID), slog.String("artist_id", a.ID),
+				slog.String("file", quarantined[i].FileName), slog.Bool("read_failed", err != nil))
+			continue
+		}
+		removed.Exact[sha] = struct{}{}
+		if digest, orientation, err := img.ContentDigestWithoutProvenance(data); err == nil && orientation != 0 {
+			removed.NoTag[publish.TagFreeContent{Digest: digest, Orientation: orientation}] = struct{}{}
+		}
+	}
+	leftSeen := make(map[PHashPlatformLeft]struct{})
 	for i := range quarantined {
 		e := &quarantined[i]
 		fail := func(connectionID, msg string) {
 			result.PlatformFailures = append(result.PlatformFailures,
 				PHashPlatformFailure{ArtistID: a.ID, FileName: e.FileName, ConnectionID: connectionID, Error: msg})
 		}
-		delRes, delErr := p.publisher.DeletePollutedBackdropOnPlatforms(ctx, a.ID, e.PHash, tolerance)
+		delRes, delErr := p.publisher.DeletePollutedBackdropOnPlatforms(ctx, a.ID, e.PHash, tolerance, removed)
 		if delErr != nil {
 			p.logger.Error("phash back-out: platform delete failed after local removal committed",
 				slog.String("op_id", opID), slog.String("artist_id", a.ID),
@@ -700,6 +745,17 @@ func (p *Pipeline) deleteRemovedSlotsOnPlatforms(ctx context.Context, a *artist.
 			continue
 		}
 		result.PlatformDeleted += delRes.Deleted
+		for _, l := range delRes.Left {
+			item := PHashPlatformLeft{ArtistID: a.ID, ConnectionID: l.ConnectionID, SHA256: l.SHA256}
+			if _, dup := leftSeen[item]; dup {
+				continue
+			}
+			leftSeen[item] = struct{}{}
+			result.PlatformLeft = append(result.PlatformLeft, item)
+			p.logger.Info("phash back-out: left a similar server backdrop whose content was not approved",
+				slog.String("op_id", opID), slog.String("artist_id", a.ID),
+				slog.String("connection_id", l.ConnectionID), slog.String("sha256", l.SHA256))
+		}
 		for _, f := range delRes.Failures {
 			p.logger.Warn("phash back-out: platform delete reported a per-connection failure",
 				slog.String("op_id", opID), slog.String("artist_id", a.ID),
