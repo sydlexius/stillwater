@@ -512,6 +512,57 @@ func TestHandleSettingsImport_InvalidJSON(t *testing.T) {
 	}
 }
 
+// TestHandleSettingsImport_MalformedJSON_JSON: a body that is not JSON must
+// fail the parse step with 400 and the "invalid JSON" message, not an empty
+// envelope that falls through to the passphrase check.
+func TestHandleSettingsImport_MalformedJSON_JSON(t *testing.T) {
+	t.Parallel()
+	router, _, _ := settingsIOTestDeps(t)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/settings/import", strings.NewReader(`{not valid json`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	router.handleSettingsImport(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if resp["error"] != "invalid JSON" {
+		t.Errorf("error = %q, want %q", resp["error"], "invalid JSON")
+	}
+}
+
+// TestHandleSettingsImport_MalformedJSON_HTMX: the same malformed body from
+// an HTMX client gets a 200 swap with the red error fragment carrying the
+// parse message, so the failure is visible in the settings pane.
+func TestHandleSettingsImport_MalformedJSON_HTMX(t *testing.T) {
+	t.Parallel()
+	router, _, _ := settingsIOTestDeps(t)
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/v1/settings/import", strings.NewReader(`{not valid json`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("HX-Request", "true")
+	w := httptest.NewRecorder()
+
+	router.handleSettingsImport(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d (HTMX swap requires 200)", w.Code, http.StatusOK)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "text-red") {
+		t.Errorf("expected red HTML fragment, got: %s", body)
+	}
+	if !strings.Contains(body, "invalid JSON") {
+		t.Errorf("expected %q in error fragment, got: %s", "invalid JSON", body)
+	}
+}
+
 // TestHandleSettingsImport_ClearsPipelineRuleCache (#3138): an import rewrites
 // rule rows (config, mode, enabled), and the pipeline's rule cache never
 // expires, so a successful import must clear it.

@@ -374,6 +374,9 @@ func TestHandleUpdateLibrary(t *testing.T) {
 	if updated.Type != "regular" {
 		t.Errorf("type = %q, want %q", updated.Type, "regular")
 	}
+	if updated.Path != updatedDir {
+		t.Errorf("path = %q, want %q", updated.Path, updatedDir)
+	}
 }
 
 func TestHandleUpdateLibrary_InvalidPath(t *testing.T) {
@@ -396,6 +399,143 @@ func TestHandleUpdateLibrary_InvalidPath(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+}
+
+// TestHandleUpdateLibrary_RelativePathRejected verifies that PUT with a
+// relative path returns 400 with the path validator's message and leaves the
+// stored library untouched.
+func TestHandleUpdateLibrary_RelativePathRejected(t *testing.T) {
+	t.Parallel()
+	r, libSvc, _ := testRouterWithLibrary(t)
+
+	dir := t.TempDir()
+	lib := &library.Library{Name: "Music", Path: dir, Type: "regular"}
+	if err := libSvc.Create(context.Background(), lib); err != nil {
+		t.Fatalf("creating library: %v", err)
+	}
+
+	const rel = "relative/dir"
+	_, pathErr := library.ValidatePath(rel)
+	if pathErr == nil {
+		t.Fatalf("precondition: ValidatePath(%q) accepted a relative path", rel)
+	}
+
+	body := fmt.Sprintf(`{"name":"Renamed","path":%q,"type":"regular"}`, rel)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/libraries/"+lib.ID, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", lib.ID)
+	w := httptest.NewRecorder()
+
+	r.handleUpdateLibrary(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if resp["error"] != pathErr.Error() {
+		t.Errorf("error = %q, want %q", resp["error"], pathErr.Error())
+	}
+
+	stored, err := libSvc.GetByID(context.Background(), lib.ID)
+	if err != nil {
+		t.Fatalf("loading library: %v", err)
+	}
+	if stored.Path != dir || stored.Name != "Music" {
+		t.Errorf("stored library changed: path = %q, name = %q; want %q, %q", stored.Path, stored.Name, dir, "Music")
+	}
+}
+
+// TestHandleUpdateLibrary_MissingPathRejected verifies that PUT with an
+// absolute path that does not exist returns 400 with the existence check's
+// message and leaves the stored library untouched.
+func TestHandleUpdateLibrary_MissingPathRejected(t *testing.T) {
+	t.Parallel()
+	r, libSvc, _ := testRouterWithLibrary(t)
+
+	dir := t.TempDir()
+	lib := &library.Library{Name: "Music", Path: dir, Type: "regular"}
+	if err := libSvc.Create(context.Background(), lib); err != nil {
+		t.Fatalf("creating library: %v", err)
+	}
+
+	absent := filepath.Join(t.TempDir(), "absent")
+	cleanAbsent, pathErr := library.ValidatePath(absent)
+	if pathErr != nil {
+		t.Fatalf("precondition: ValidatePath(%q): %v", absent, pathErr)
+	}
+	existErr := library.CheckPathExists(cleanAbsent)
+	if existErr == nil {
+		t.Fatalf("precondition: CheckPathExists(%q) accepted a missing directory", cleanAbsent)
+	}
+
+	body := fmt.Sprintf(`{"name":"Renamed","path":%q,"type":"regular"}`, absent)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/libraries/"+lib.ID, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", lib.ID)
+	w := httptest.NewRecorder()
+
+	r.handleUpdateLibrary(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if resp["error"] != existErr.Error() {
+		t.Errorf("error = %q, want %q", resp["error"], existErr.Error())
+	}
+
+	stored, err := libSvc.GetByID(context.Background(), lib.ID)
+	if err != nil {
+		t.Fatalf("loading library: %v", err)
+	}
+	if stored.Path != dir || stored.Name != "Music" {
+		t.Errorf("stored library changed: path = %q, name = %q; want %q, %q", stored.Path, stored.Name, dir, "Music")
+	}
+}
+
+// TestHandleUpdateLibrary_PathErrorReportedBeforeType verifies the validation
+// order: when the body has both a bad path and a bad type, the 400 names the
+// path error. The path is checked first, so the type message must not appear.
+func TestHandleUpdateLibrary_PathErrorReportedBeforeType(t *testing.T) {
+	t.Parallel()
+	r, libSvc, _ := testRouterWithLibrary(t)
+
+	dir := t.TempDir()
+	lib := &library.Library{Name: "Music", Path: dir, Type: "regular"}
+	if err := libSvc.Create(context.Background(), lib); err != nil {
+		t.Fatalf("creating library: %v", err)
+	}
+
+	const rel = "relative/dir"
+	_, pathErr := library.ValidatePath(rel)
+	if pathErr == nil {
+		t.Fatalf("precondition: ValidatePath(%q) accepted a relative path", rel)
+	}
+
+	body := fmt.Sprintf(`{"path":%q,"type":"classical"}`, rel)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/libraries/"+lib.ID, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", lib.ID)
+	w := httptest.NewRecorder()
+
+	r.handleUpdateLibrary(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+	}
+	var resp map[string]string
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	if resp["error"] != pathErr.Error() {
+		t.Errorf("error = %q, want the path error %q", resp["error"], pathErr.Error())
 	}
 }
 
