@@ -2127,7 +2127,24 @@ components:
           description: 0-based index of the backdrop on the platform
         thumbnail_url:
           type: string
-          description: Proxy URL to fetch the backdrop thumbnail through Stillwater
+          description: >
+            Proxy URL for the backdrop thumbnail. When sha256 is present the
+            URL ends in ?sha256=<that digest>, so only the hashed image is
+            served (409 if the platform's list has changed). Without a digest
+            the URL is plain and its response is not cacheable.
+        sha256:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: >
+            Lowercase hex sha256 of the full-size image at this index when the
+            list was built. Send it to the assign endpoint. Omitted when the
+            image could not be fetched.
+        sha256_unavailable:
+          type: boolean
+          description: >
+            True when the image could not be fetched for hashing, so sha256 is
+            omitted and the backdrop cannot be assigned. Reload the list to
+            retry. Omitted otherwise.
     MetadataChange:
       type: object
       description: A single field-level metadata change recorded for an artist.
@@ -16821,7 +16838,16 @@ paths:
                   type: integer
                   minimum: 0
                   description: 0-based index of the backdrop on the platform
-              required: [connection_id, platform_index]
+                sha256:
+                  type: string
+                  pattern: "^[0-9a-f]{64}$"
+                  description: >
+                    Lowercase hex sha256 of the image the caller saw at
+                    platform_index (the sha256 field of the platform-backdrops
+                    listing). The image at that index is re-fetched and must
+                    hash to this value, otherwise nothing is written and 409 is
+                    returned.
+              required: [connection_id, platform_index, sha256]
       responses:
         "200":
           description: Backdrop assigned to slot
@@ -16845,17 +16871,22 @@ paths:
                     items:
                       type: string
         "400":
-          description: Invalid slot (gap), missing connection, or bad request
+          description: Invalid slot (gap), missing connection, missing or malformed sha256, or bad request
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: Write blocked by the conflict ledger
+          description: >
+            Write blocked by the conflict ledger, or the image at
+            platform_index no longer matches sha256 (the server's images
+            changed; reload the listing). Nothing is written in either case.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ConflictWriteBlock"
+                anyOf:
+                  - $ref: "#/components/schemas/ConflictWriteBlock"
+                  - $ref: "#/components/schemas/Error"
         "502":
           description: Failed to download backdrop from platform
           content:
@@ -16971,16 +17002,39 @@ paths:
           required: true
           schema:
             type: integer
+        - name: sha256
+          in: query
+          description: >
+            Lowercase hex sha256 the image at this index must have (the
+            listing puts it in every thumbnail_url). Served only on a match,
+            otherwise 409. Omitted: served as is, but not cacheable.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
       responses:
         "200":
-          description: Proxied backdrop image
+          description: Proxied image; `private, max-age=3600` when verified by sha256, else `no-store`.
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: >
+            Invalid index, or sha256 not 64 lowercase hex (empty too). Errors are `no-store`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: No platform mapping or connection not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: >
+            The image now at this index does not match sha256; list again. No image bytes are sent.
           content:
             application/json:
               schema:

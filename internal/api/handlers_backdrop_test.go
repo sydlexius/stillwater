@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -14,7 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sydlexius/stillwater/internal/artist"
 	"github.com/sydlexius/stillwater/internal/auth"
@@ -24,6 +27,7 @@ import (
 	img "github.com/sydlexius/stillwater/internal/image"
 	"github.com/sydlexius/stillwater/internal/nfo"
 	"github.com/sydlexius/stillwater/internal/platform"
+	"github.com/sydlexius/stillwater/internal/publish/publishtest"
 	"github.com/sydlexius/stillwater/internal/rule"
 )
 
@@ -76,6 +80,22 @@ func testRouterForBackdrops(t *testing.T) (*Router, *artist.Service) {
 	r.conflictGate = conflict.NewGate(r.conflictDetector)
 
 	return r, artistSvc
+}
+
+// solidTestJPEG generates a 16x16 JPEG filled with one color.
+func solidTestJPEG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	im := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for x := range 16 {
+		for y := range 16 {
+			im.Set(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, im, nil); err != nil {
+		t.Fatalf("encoding test jpeg: %v", err)
+	}
+	return buf.Bytes()
 }
 
 // createTestJPEGForBackdrop generates a small test JPEG.
@@ -278,7 +298,7 @@ func TestHandleFanartSlotAssign(t *testing.T) {
 		t.Fatalf("setting platform ID: %v", err)
 	}
 
-	body := `{"connection_id":"conn-emby","platform_index":0}`
+	body := `{"connection_id":"conn-emby","platform_index":0,"sha256":"` + sha256Hex(jpegData) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/artists/"+a.ID+"/images/fanart/0/assign", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetPathValue("id", a.ID)
@@ -296,6 +316,280 @@ func TestHandleFanartSlotAssign(t *testing.T) {
 	paths, _ := img.DiscoverFanart(context.Background(), artistDir, primary)
 	if len(paths) != 1 {
 		t.Fatalf("got %d fanart files, want 1", len(paths))
+	}
+}
+
+// assignAgainstPeer drives the assign handler for slot 0 against a publishtest
+// Peer seeded with two distinct backdrops. It returns the response and the local
+// artist directory.
+func assignAgainstPeer(t *testing.T, body func(shown []byte) string, shiftPeer bool) (*httptest.ResponseRecorder, string, *publishtest.Peer) {
+	t.Helper()
+	pictureA := solidTestJPEG(t, color.RGBA{R: 255, A: 255})
+	pictureB := solidTestJPEG(t, color.RGBA{B: 255, A: 255})
+	peer := publishtest.NewPeer(connection.TypeEmby, [][]byte{pictureA, pictureB})
+	srv := httptest.NewServer(peer)
+	t.Cleanup(srv.Close)
+
+	r, artistSvc := testRouterForBackdrops(t)
+	artistDir := t.TempDir()
+	a := &artist.Artist{Name: "ShiftArtist", SortName: "ShiftArtist", Type: "group", Path: artistDir}
+	if err := artistSvc.Create(context.Background(), a); err != nil {
+		t.Fatalf("creating artist: %v", err)
+	}
+	addTestConnectionWithURLForBackdrop(t, r, srv.URL)
+	if err := artistSvc.SetPlatformID(context.Background(), a.ID, "conn-emby", "emby-artist-1"); err != nil {
+		t.Fatalf("setting platform ID: %v", err)
+	}
+
+	if shiftPeer {
+		// An operator removes slot 0 on the server between render and click,
+		// so index 0 now holds pictureB.
+		if !peer.OperatorDelete(0) {
+			t.Fatal("peer delete of slot 0 failed")
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/artists/"+a.ID+"/images/fanart/0/assign", strings.NewReader(body(pictureA)))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", a.ID)
+	req.SetPathValue("slot", "0")
+	// A real translator, so the response carries the operator-facing text.
+	req = req.WithContext(testI18nCtx(t, req.Context()))
+	w := httptest.NewRecorder()
+	r.handleFanartSlotAssign(w, req)
+	return w, artistDir, peer
+}
+
+func bodyWithSHA(sha string) func([]byte) string {
+	return func([]byte) string {
+		return `{"connection_id":"conn-emby","platform_index":0,"sha256":"` + sha + `"}`
+	}
+}
+
+// bodyOfShown builds a body carrying the sha of the picture the operator saw.
+func bodyOfShown(shown []byte) string { return bodyWithSHA(sha256Hex(shown))(nil) }
+
+// A shifted peer index must be refused with 409 and leave the library untouched.
+func TestHandleFanartSlotAssign_ShiftedIndexRefused(t *testing.T) {
+	t.Parallel()
+	w, dir, _ := assignAgainstPeer(t, bodyOfShown, true)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decoding 409 body: %v", err)
+	}
+	const want = "The images on the media server changed since this page loaded, so nothing was assigned. Reload the page and try again."
+	if resp["error"] != want {
+		t.Errorf("error = %q, want %q", resp["error"], want)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading artist dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("artist dir has %d entries after a refused assign, want 0", len(entries))
+	}
+}
+
+// A matching sha assigns the exact picture the operator saw.
+func TestHandleFanartSlotAssign_MatchingSHAWritesChosenPicture(t *testing.T) {
+	t.Parallel()
+	w, dir, _ := assignAgainstPeer(t, bodyOfShown, false)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "fanart.jpg"))
+	if err != nil {
+		t.Fatalf("reading assigned fanart: %v", err)
+	}
+	// The write re-encodes (metadata), so compare content: the chosen picture
+	// has a red top-left pixel, the other one is blue.
+	decoded, _, err := image.Decode(bytes.NewReader(got))
+	if err != nil {
+		t.Fatalf("decoding assigned fanart: %v", err)
+	}
+	if rr, _, bb, _ := decoded.At(0, 0).RGBA(); rr>>8 < 200 || bb>>8 > 50 {
+		t.Errorf("assigned fanart top-left pixel r=%d b=%d, want the red picture", rr>>8, bb>>8)
+	}
+}
+
+// The listing carries the sha256 of each full-size image so the tile can echo it.
+func TestHandlePlatformBackdrops_IncludesSHA256(t *testing.T) {
+	t.Parallel()
+	pictures := [][]byte{solidTestJPEG(t, color.RGBA{R: 255, A: 255}), solidTestJPEG(t, color.RGBA{B: 255, A: 255})}
+	srv := httptest.NewServer(publishtest.NewPeer(connection.TypeEmby, pictures))
+	defer srv.Close()
+
+	r, artistSvc := testRouterForBackdrops(t)
+	a := addTestArtist(t, artistSvc, "ListArtist")
+	addTestConnectionWithURLForBackdrop(t, r, srv.URL)
+	if err := artistSvc.SetPlatformID(context.Background(), a.ID, "conn-emby", "emby-artist-1"); err != nil {
+		t.Fatalf("setting platform ID: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/artists/"+a.ID+"/platform-backdrops", nil)
+	req.SetPathValue("id", a.ID)
+	w := httptest.NewRecorder()
+	r.handlePlatformBackdrops(w, req)
+
+	var resp struct {
+		Connections []platformBackdropConnection `json:"connections"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil || len(resp.Connections) != 1 {
+		t.Fatalf("decode err=%v connections=%d; body: %s", err, len(resp.Connections), w.Body.String())
+	}
+	for i, bd := range resp.Connections[0].Backdrops {
+		if bd.SHA256 != sha256Hex(pictures[i]) {
+			t.Errorf("backdrop[%d] sha256 = %q, want %q", i, bd.SHA256, sha256Hex(pictures[i]))
+		}
+	}
+}
+
+// listBackdropsFrom runs the listing handler for one artist mapped to an Emby
+// connection served by h. With htmx set it returns the rendered panel.
+func listBackdropsFrom(t *testing.T, h http.Handler, htmx bool) string {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+
+	r, artistSvc := testRouterForBackdrops(t)
+	a := addTestArtist(t, artistSvc, "ListArtist")
+	addTestConnectionWithURLForBackdrop(t, r, srv.URL)
+	if err := artistSvc.SetPlatformID(context.Background(), a.ID, "conn-emby", "emby-artist-1"); err != nil {
+		t.Fatalf("setting platform ID: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/artists/"+a.ID+"/platform-backdrops", nil)
+	req.SetPathValue("id", a.ID)
+	if htmx {
+		req.Header.Set("HX-Request", "true")
+	}
+	req = req.WithContext(testI18nCtx(t, req.Context()))
+	w := httptest.NewRecorder()
+	r.handlePlatformBackdrops(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", w.Code, w.Body.String())
+	}
+	return w.Body.String()
+}
+
+// One failed download marks only that item: the API says so explicitly, and the
+// panel shows a note in place of its Assign button.
+func TestHandlePlatformBackdrops_FetchFailureMarksOnlyThatItem(t *testing.T) {
+	t.Parallel()
+	pictures := [][]byte{
+		solidTestJPEG(t, color.RGBA{R: 255, A: 255}),
+		solidTestJPEG(t, color.RGBA{G: 255, A: 255}),
+		solidTestJPEG(t, color.RGBA{B: 255, A: 255}),
+	}
+	peer := publishtest.NewPeer(connection.TypeEmby, pictures)
+	peer.InjectFault(http.MethodGet, 1, 100) // every download of index 1 fails
+
+	var resp struct {
+		Connections []platformBackdropConnection `json:"connections"`
+	}
+	body := listBackdropsFrom(t, peer, false)
+	if err := json.Unmarshal([]byte(body), &resp); err != nil || len(resp.Connections) != 1 || len(resp.Connections[0].Backdrops) != 3 {
+		t.Fatalf("decode err=%v; body: %s", err, body)
+	}
+	for i, bd := range resp.Connections[0].Backdrops {
+		want := platformBackdropItem{Index: i, ThumbnailURL: bd.ThumbnailURL, SHA256: sha256Hex(pictures[i])}
+		if i == 1 {
+			want.SHA256, want.SHA256Unavailable = "", true
+		}
+		if bd != want {
+			t.Errorf("backdrop[%d] = %+v, want %+v", i, bd, want)
+		}
+	}
+
+	// Splitting on the tile wrapper gives one chunk per tile after the header.
+	// Unescape so the hx-vals JSON reads as written.
+	tiles := strings.Split(html.UnescapeString(listBackdropsFrom(t, peer, true)), `class="relative rounded border`)[1:]
+	if len(tiles) != 3 {
+		t.Fatalf("rendered %d tiles, want 3", len(tiles))
+	}
+	const note = "Couldn't verify this image; reload to assign"
+	for i, tile := range tiles {
+		hasButton := strings.Contains(tile, "/assign")
+		hasNote := strings.Contains(tile, note)
+		if i == 1 {
+			if hasButton || !hasNote {
+				t.Errorf("tile[1] button=%v note=%v, want only the note; tile: %s", hasButton, hasNote, tile)
+			}
+			continue
+		}
+		if vals := `"sha256":"` + sha256Hex(pictures[i]) + `"`; !hasButton || hasNote || !strings.Contains(tile, vals) {
+			t.Errorf("tile[%d] button=%v note=%v, want a button carrying %s; tile: %s", i, hasButton, hasNote, vals, tile)
+		}
+	}
+}
+
+// Downloads run in parallel, but never more than backdropHashConcurrency.
+func TestHandlePlatformBackdrops_BoundsConcurrentDownloads(t *testing.T) {
+	t.Parallel()
+	pictures := make([][]byte, 3*backdropHashConcurrency)
+	for i := range pictures {
+		pictures[i] = solidTestJPEG(t, color.RGBA{R: uint8(i * 20), A: 255})
+	}
+	peer := publishtest.NewPeer(connection.TypeEmby, pictures)
+
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	full := make(chan struct{}) // closed once the limit is reached
+	var closeFull sync.Once
+	// The wait happens before the peer is called, because the peer serializes.
+	gated := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.Contains(req.URL.Path, "/Images/Backdrop/") {
+			mu.Lock()
+			inFlight++
+			peak = max(peak, inFlight)
+			if inFlight == backdropHashConcurrency {
+				closeFull.Do(func() { close(full) })
+			}
+			mu.Unlock()
+			select {
+			case <-full:
+			case <-time.After(2 * time.Second): // sequential code ends up here
+			}
+			time.Sleep(20 * time.Millisecond) // let any excess request arrive
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}
+		peer.ServeHTTP(w, req)
+	})
+
+	listBackdropsFrom(t, gated, false)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != backdropHashConcurrency {
+		t.Errorf("peak concurrent downloads = %d, want %d", peak, backdropHashConcurrency)
+	}
+}
+
+// A missing or malformed sha is a 400 before any platform call.
+func TestHandleFanartSlotAssign_BadSHARejected(t *testing.T) {
+	t.Parallel()
+	for name, sha := range map[string]string{
+		"missing":   "",
+		"short":     "abc123",
+		"uppercase": strings.Repeat("A", 64),
+		"not hex":   strings.Repeat("g", 64),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w, dir, peer := assignAgainstPeer(t, bodyWithSHA(sha), false)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body: %s", w.Code, w.Body.String())
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+				t.Fatalf("artist dir has %d entries, want 0", len(entries))
+			}
+			if reqs := peer.Requests(); len(reqs) != 0 {
+				t.Fatalf("peer received %+v, want no requests", reqs)
+			}
+		})
 	}
 }
 
@@ -319,7 +613,7 @@ func TestHandleFanartSlotAssign_GapRejected(t *testing.T) {
 	}
 
 	// Try to assign to slot 5 when no fanart exists (gap).
-	body := `{"connection_id":"conn-emby","platform_index":0}`
+	body := `{"connection_id":"conn-emby","platform_index":0,"sha256":"` + sha256Hex([]byte("x")) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/artists/"+a.ID+"/images/fanart/5/assign", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetPathValue("id", a.ID)
