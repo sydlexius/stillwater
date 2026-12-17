@@ -2,7 +2,7 @@
 description: Get artwork from providers or the web, crop in-browser, save canonical filenames.
 ---
 
-<!-- code: internal/api/router.go (POST /artists/{id}/images/upload, /fetch, /crop, /logo/trim, GET /search, /websearch, fanart batch + reorder + assign endpoints), internal/api/handlers_image.go (maxUploadSize 25MB, aspect-ratio check before save), internal/image/geometry.go (CheckGeometry, SlotAspectRatio, tolerance), internal/image/processor.go (Resize, IsLowResolution thresholds), web/templates/artist.templ (cropper integration), web/templates/backdrop_management.templ (per-slot crop/fetch buttons). -->
+<!-- code: internal/api/router.go (POST /artists/{id}/images/upload, /fetch, /crop, /logo/trim, GET /search, /websearch, fanart batch + reorder + assign endpoints), internal/api/handlers_backdrop.go (platform-backdrops listing, fanart slot assign with the required sha256), internal/api/handlers_image.go (maxUploadSize 25MB, aspect-ratio check before save), internal/image/geometry.go (CheckGeometry, SlotAspectRatio, tolerance), internal/image/processor.go (Resize, IsLowResolution thresholds), web/templates/artist.templ (cropper integration), web/templates/backdrop_management.templ (per-slot crop/fetch buttons). -->
 
 # Fetch and crop images
 
@@ -121,6 +121,18 @@ To delete:
 To delete many at once:
 
 - In the **Backdrops** tab, tick the checkbox on each fanart you want to remove, then click **Delete selected** (the button label updates to **Delete N selected** as soon as you've ticked at least one).
+
+### Assign a platform backdrop (API)
+
+Over the API, `POST /api/v1/artists/{id}/images/fanart/{slot}/assign` copies a backdrop from a connected Emby or Jellyfin server into a local fanart slot. The request body needs `connection_id`, `platform_index`, and `sha256`. The `sha256` is the hash of the image the caller was shown, and it is required. Get it from `GET /api/v1/artists/{id}/platform-backdrops`, which returns a `sha256` for each backdrop. Each backdrop's `thumbnail_url` ends in `?sha256=<that hash>`, so the image you display is the one that was hashed; if the server's list has changed, it answers `409` instead. Use the URL as given: without the parameter a thumbnail is never cached.
+
+The hash guards against a shifted index. Backdrops on the server are addressed by position, so adding or removing one there changes which picture sits at a given index. On assign, Stillwater downloads the image at `platform_index` again and compares it to `sha256`:
+
+- A missing `sha256`, or one that is not 64 lowercase hex characters, is rejected with `400`.
+- If the image at that index no longer matches, the request is refused with `409` and nothing is written. List the backdrops again and retry with the new values.
+- If the server could not deliver an image when the list was built, that backdrop is listed with `sha256_unavailable: true` and no `sha256`. It cannot be assigned until a later listing succeeds.
+
+This is a breaking change for API callers that sent only `platform_index`: those requests now get `400`. The listing downloads every backdrop in full to hash it, so it can take a while for artists with many backdrops.
 
 ## Comparison view
 
