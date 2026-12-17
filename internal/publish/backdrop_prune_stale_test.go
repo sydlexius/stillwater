@@ -170,6 +170,40 @@ func fanartRows(n int) *fakeArtistImages {
 	return &fakeArtistImages{rows: rows}
 }
 
+// TestReadStaleLocal_CancelDuringFinalListingIsAnError: a context canceled while
+// the last listing's files are hashed is an error matching context.Canceled,
+// never an "unreadable local fanart" policy skip.
+func TestReadStaleLocal_CancelDuringFinalListingIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	for i, f := range []string{"fanart.jpg", "fanart2.jpg", "fanart3.jpg", "fanart4.jpg", "extra.jpg"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte{byte(i), 2}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := New(Deps{Logger: silentLogger()})
+	p.artistImages = fanartRows(4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, names, _ := p.staleFanartNames(ctx)
+	calls := 0
+	orig := discoverNamedFanart
+	t.Cleanup(func() { discoverNamedFanart = orig })
+	// The last listing returns a file that is not a slot (so it is hashed only
+	// there) and cancels the context as it returns.
+	discoverNamedFanart = func(context.Context, string, string) ([]string, error) {
+		if calls++; calls < len(names) {
+			return nil, nil
+		}
+		cancel()
+		return []string{filepath.Join(dir, "extra.jpg")}, nil
+	}
+	_, _, _, err := p.readStaleLocal(ctx, &artist.Artist{ID: "a1", Path: dir}, 5)
+	var skip *pruneSkipError
+	if !errors.Is(err, context.Canceled) || errors.As(err, &skip) {
+		t.Errorf("err = %v, want one matching context.Canceled and not a skip", err)
+	}
+}
+
 // TestReadStaleLocal_SecondListingErrorIsAFailure: the per-name listings after
 // the first can fail on their own; that must decline, not shrink the local set.
 func TestReadStaleLocal_SecondListingErrorIsAFailure(t *testing.T) {
@@ -214,6 +248,7 @@ func TestReadStaleLocal(t *testing.T) {
 		profile   activeProfileProvider
 		path      string // overrides the folder; "-" means none
 		chmodName string
+		cached    bool // no artist path; the files live in the image cache
 		wantSlots int
 		wantAny   int
 		noTail    bool
@@ -227,6 +262,8 @@ func TestReadStaleLocal(t *testing.T) {
 		// default convention, so the push-order slots are 1 but all 6 files are local.
 		{name: "another known naming is still local", files: []string{"backdrop.jpg", "backdrop2.jpg", "backdrop3.jpg", "backdrop4.jpg", "backdrop5.jpg", "fanart.jpg"},
 			total: 7, rows: fanartRows(1), wantSlots: 1, wantAny: 6},
+		{name: "no path: fanart in the image cache is read", files: []string{"backdrop.jpg", "backdrop2.jpg", "backdrop3.jpg", "backdrop4.jpg", "backdrop5.jpg", "fanart.jpg"},
+			total: 7, rows: fanartRows(1), cached: true, wantSlots: 1, wantAny: 6},
 		{name: "profile naming sets the slot order", files: []string{"backdrop.jpg", "backdrop2.jpg", "backdrop3.jpg"}, total: 4, rows: fanartRows(3),
 			profile: profileFn{p: &platform.Profile{ImageNaming: platform.ImageNaming{Fanart: []string{"backdrop.jpg"}}}}, wantSlots: 3, wantAny: 3},
 		{name: "profile read error", files: defaults, total: 5, rows: fanartRows(4), profile: profileFn{err: errors.New("db locked")}, wantErr: true},
@@ -243,6 +280,12 @@ func TestReadStaleLocal(t *testing.T) {
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if tc.cached { // the cache holds one folder per artist ID
+				dir = filepath.Join(dir, "a1")
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for j, f := range tc.files {
 				if err := os.WriteFile(filepath.Join(dir, f), []byte{byte(i), byte(j), 1}, 0o600); err != nil {
 					t.Fatal(err)
@@ -261,6 +304,10 @@ func TestReadStaleLocal(t *testing.T) {
 			p := New(Deps{Logger: silentLogger()})
 			p.artistImages, p.platformService = tc.rows, tc.profile
 			a := &artist.Artist{ID: "a1", Path: dir}
+			if tc.cached {
+				p.SetImageCacheDir(filepath.Dir(dir))
+				a.Path = ""
+			}
 			switch tc.path {
 			case "-":
 				a.Path = ""

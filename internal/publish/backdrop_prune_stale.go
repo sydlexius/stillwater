@@ -191,7 +191,10 @@ func (p *Publisher) readStaleLocal(ctx context.Context, a *artist.Artist, total 
 	if err != nil {
 		return nil, nil, false, err
 	}
-	paths, err := p.discoverFanartFolder(ctx, a.Path, primary, "stale")
+	// ImageDir is the artist's folder, or the managed image cache when it has
+	// none (as the perceptual tier reads it); "" when neither exists.
+	dir := p.ImageDir(a)
+	paths, err := p.discoverFanartFolder(ctx, dir, primary, "stale")
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -227,7 +230,7 @@ func (p *Publisher) readStaleLocal(ctx context.Context, a *artist.Artist, total 
 	}
 	anyLocal = make(map[[32]byte]bool)
 	for _, name := range names {
-		named, dErr := discoverNamedFanart(ctx, a.Path, name)
+		named, dErr := discoverNamedFanart(ctx, dir, name)
 		if dErr != nil {
 			return nil, nil, false, fmt.Errorf("stale tier skipped: listing local fanart: %w", dErr)
 		}
@@ -236,6 +239,11 @@ func (p *Publisher) readStaleLocal(ctx context.Context, a *artist.Artist, total 
 				anyLocal[s.hash] = true
 			}
 		}
+	}
+	// hashOf drops HashFile's error, so a context canceled while hashing would
+	// read as unreadable files. Cancellation is an error, not a policy skip.
+	if cErr := ctx.Err(); cErr != nil {
+		return nil, nil, false, fmt.Errorf("stale tier: reading local fanart: %w", cErr)
 	}
 	unreadable := 0
 	for _, s := range byPath {
