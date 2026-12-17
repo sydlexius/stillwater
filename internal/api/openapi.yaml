@@ -4002,14 +4002,14 @@ paths:
         re-detects from the live database (a stale report is never trusted),
         re-verifies the picture against the bytes on disk AND against the
         matched counterpart, quarantines the bytes, removes the slot locally,
-        and then deletes the mirrored copy from every connected platform the
-        artist is mapped to. The platform delete runs only AFTER the
+        and then deletes the verified mirrored copy from every connected platform
+        the artist is mapped to. The platform delete runs only AFTER the
         authoritative on-disk removal commits -- a fuzzy perceptual match never
-        authorizes a delete on its own. Known limit: the platform delete finds
-        pictures by perceptual similarity, so it can also remove a lookalike on
-        the media server that a dry-run preview did not list (to be closed in
-        slice 2 of #2882). Quarantined bytes are retained so a
-        false positive is fully recoverable via
+        authorizes a delete on its own. A media-server copy is deleted only when
+        its content matches a file this run quarantined and the quarantined
+        file can still be verified; similar pictures whose content is not
+        approved are left in place and listed in platform_left. Quarantined
+        bytes are retained so a false positive can be restored via
         /reports/phash-mismatch/restore. Set dry_run to preview without
         mutating anything. Scope to one artist with artist_id, or set
         all_artists to run library-wide (one of the two is required so a

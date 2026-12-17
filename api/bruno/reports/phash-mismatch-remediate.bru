@@ -22,8 +22,8 @@ body:json {
 
 docs {
   Destructive back-out of cross-artist backdrop pollution (#2564 PR-4b):
-  quarantines the flagged bytes, removes them locally, and deletes the mirrored
-  copy from connected platforms. POST /api/v1/reports/phash-mismatch/remediate
+  quarantines the flagged bytes, removes them locally, and deletes the verified
+  mirrored copy from connected platforms. POST /api/v1/reports/phash-mismatch/remediate
   with {artist_id?, all_artists, dry_run, tolerance} (snake_case).
 
   Admin-gated: the gate is in-handler (requireForeignAdmin), not on the route,
