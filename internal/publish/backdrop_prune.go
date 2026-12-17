@@ -347,24 +347,43 @@ func backdropRedundantIndices(ctx context.Context, client backdropPruneClient, p
 // still returned. A judgement made with one image unreadable could delete the
 // copy that unreadable image was the better twin of.
 func detectBackdropRedundancy(ctx context.Context, client backdropPruneClient, platformArtistID string, opts perceptualPruneOpts) (redundant []redundantBackdrop, total int, perceptualErr, err error) {
+	scan, err := scanBackdrops(ctx, client, platformArtistID, opts)
+	return scan.redundant, scan.total, scan.perceptualErr, err
+}
+
+// backdropScan is everything one read of a platform item's backdrops yields.
+// hashes (the sha256 of every slot, by index) is kept so the stale tier
+// (#3175) judges the SAME bytes the exact tier did, with no second read; it is
+// nil when total <= 1, where there is nothing to compare and no tail.
+type backdropScan struct {
+	redundant     []redundantBackdrop
+	total         int
+	hashes        [][32]byte
+	perceptualErr error
+}
+
+// scanBackdrops is detectBackdropRedundancy's body, returning the whole scan.
+// A fetch error returns the zero backdropScan: no partial result escapes.
+func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArtistID string, opts perceptualPruneOpts) (backdropScan, error) {
+	var perceptualErr error
 	detail, err := client.GetArtistDetail(ctx, platformArtistID)
 	if err != nil {
 		var statusErr *httpclient.StatusError
 		if errors.As(err, &statusErr) && statusErr.IsNotFound() {
-			return nil, 0, nil, fmt.Errorf("fetching artist detail: %w: %w", errArtistAbsentOnPlatform, err)
+			return backdropScan{}, fmt.Errorf("fetching artist detail: %w: %w", errArtistAbsentOnPlatform, err)
 		}
-		return nil, 0, nil, fmt.Errorf("fetching artist detail: %w", err)
+		return backdropScan{}, fmt.Errorf("fetching artist detail: %w", err)
 	}
 	count := detail.BackdropCount
 	if count <= 1 {
-		return nil, count, nil, nil
+		return backdropScan{total: count}, nil
 	}
 	hashes := make([][32]byte, 0, count)
 	var fps []backdropFingerprint
 	for i := 0; i < count; i++ {
 		data, _, fErr := client.GetArtistBackdrop(ctx, platformArtistID, i)
 		if fErr != nil {
-			return nil, 0, nil, fmt.Errorf("fetching backdrop %d: %w", i, fErr)
+			return backdropScan{}, fmt.Errorf("fetching backdrop %d: %w", i, fErr)
 		}
 		content := sha256.Sum256(data)
 		hashes = append(hashes, content)
@@ -377,9 +396,11 @@ func detectBackdropRedundancy(ctx context.Context, client backdropPruneClient, p
 			fps = append(fps, fp)
 		}
 	}
-	redundant = dedupBackdropIndices(hashes)
+	redundant := dedupBackdropIndices(hashes)
 	if !opts.Enabled || perceptualErr != nil {
-		return redundant, count, perceptualErr, nil
+		// perceptualErr is a tier-level refusal carried IN the scan, not a failure
+		// of the scan itself: the exact tier's result above is still good.
+		return backdropScan{redundant: redundant, total: count, hashes: hashes, perceptualErr: perceptualErr}, nil //nolint:nilerr // see above
 	}
 	claimed := make(map[int]bool, len(redundant))
 	for _, rb := range redundant {
@@ -387,7 +408,7 @@ func detectBackdropRedundancy(ctx context.Context, client backdropPruneClient, p
 	}
 	redundant = append(redundant, perceptualRedundantAt(fps, claimed, opts.tolerance())...)
 	sortRedundantDescending(redundant)
-	return redundant, count, nil, nil
+	return backdropScan{redundant: redundant, total: count, hashes: hashes}, nil
 }
 
 // connAbsenceTally accumulates, per connection, how many artists carried a
@@ -587,6 +608,13 @@ type PlatformBackdropPruneResult struct {
 	// they let a caller tell "nothing redundant" from "nothing was read".
 	Examined  []PlatformBackdropPruneTarget
 	Unhealthy []string
+	// StaleUnproven counts platform backdrops beyond the local count that the
+	// stale tier did NOT plan to remove: ones Stillwater cannot prove it pushed
+	// (an operator may have added them), and slots dropped because another
+	// planned entry's survivor is itself a stale candidate (for example platform
+	// [A,B,X,X], local [A,B], X in the ledger: slot 3 points at slot 2, so
+	// slot 3 is not planned and counts here). Reported, never deleted.
+	StaleUnproven int
 }
 
 // PlatformBackdropPruneTarget is one artist/connection pair detection read.
@@ -639,6 +667,13 @@ type PlatformBackdropPruneScope struct {
 	// operator sees which index survives each group BEFORE any artwork is
 	// removed, and no cache is invalidated because nothing changed.
 	DryRun bool
+	// StaleTail adds the stale-tail tier (#3175): Emby backdrops beyond the local
+	// count that Stillwater pushed (see detectStaleTail). Not wired yet; the
+	// next slice of #3175 connects it to the prune engine. The contract: DRY RUN
+	// ONLY (Validate refuses a live run), and internal API only (the HTTP handler
+	// builds its scope field by field, platformPruneRequest.scope, and never
+	// sets this).
+	StaleTail bool
 	// tolerance: zero (every API-path scope) means the default. Only
 	// PrunePlatformBackdropsForArtist sets it, after validating it.
 	tolerance float64
@@ -653,6 +688,12 @@ var (
 	ErrPruneScopeMissing = errors.New("an artist scope is required; set AllArtists to run library-wide")
 	// ErrPruneScopeAmbiguous: both were set.
 	ErrPruneScopeAmbiguous = errors.New("scope is mutually exclusive: set exactly one of ArtistID or AllArtists")
+	// ErrStaleTailLiveUnsupported: StaleTail was requested without DryRun. A
+	// planned stale entry is NOT proof the image was deliberately removed: it
+	// only says Stillwater pushed it once and it is no longer local. Before any
+	// live delete, a later slice must require a record that Stillwater itself
+	// deleted the image locally; until then the tier only plans.
+	ErrStaleTailLiveUnsupported = errors.New("the stale-tail tier supports dry runs only")
 )
 
 // Validate enforces the scope invariants. Every failure is an error, never a
@@ -668,6 +709,9 @@ func (s PlatformBackdropPruneScope) Validate() error {
 	}
 	if s.ArtistID != "" && s.AllArtists {
 		return ErrPruneScopeAmbiguous
+	}
+	if s.StaleTail && !s.DryRun {
+		return ErrStaleTailLiveUnsupported
 	}
 	return nil
 }
@@ -709,8 +753,9 @@ type PlatformBackdropPrunePlanEntry struct {
 	ConnectionID string
 	Index        int
 	Survivor     int
-	// Tier is PruneTierExact or PruneTierPerceptual: which evidence the delete
-	// rests on, so an operator reading a dry run can tell them apart.
+	// Tier is PruneTierExact, PruneTierPerceptual or PruneTierStale: which
+	// evidence the delete rests on, so an operator reading a dry run can tell
+	// them apart. A stale entry has no survivor (Survivor is -1).
 	Tier string
 	// Outcome is one of the PrunePlan* constants above.
 	Outcome string
@@ -894,20 +939,9 @@ func (p *Publisher) perceptualOptsFor(ctx context.Context, a *artist.Artist) (pe
 		return perceptualPruneOpts{}, err
 	}
 	twins := make(map[[32]byte]bool)
-	dir := p.ImageDir(a)
-	if dir == "" {
-		return perceptualPruneOpts{}, &pruneSkipError{PruneSkipNoLocalFolder, "perceptual tier skipped: artist has no local image folder"}
-	}
-	paths, err := img.DiscoverFanart(ctx, dir, p.getActiveFanartPrimary(ctx))
+	paths, err := p.discoverFanartFolder(ctx, p.ImageDir(a), p.getActiveFanartPrimary(ctx), "perceptual")
 	if err != nil {
-		return perceptualPruneOpts{}, fmt.Errorf("perceptual tier skipped: listing local fanart: %w", err)
-	}
-	// An artist with a folder but NO fanart in it is indistinguishable from a
-	// folder on a mount that is down. Treating it as "no local twins" would
-	// strip the twin protection exactly when the local copy cannot be seen, so
-	// it is treated as unknown and the tier is skipped.
-	if len(paths) == 0 {
-		return perceptualPruneOpts{}, &pruneSkipError{PruneSkipEmptyLocalFolder, "perceptual tier skipped: no local fanart found in the artist folder"}
+		return perceptualPruneOpts{}, err
 	}
 	local, unreadable := p.localFanartHashes(ctx, paths)
 	if unreadable > 0 {
@@ -923,23 +957,57 @@ func (p *Publisher) perceptualOptsFor(ctx context.Context, a *artist.Artist) (pe
 	return perceptualPruneOpts{Enabled: true, LocalTwins: twins}, nil
 }
 
+// discoverFanartFolder lists the artist's fanart in dir for the primary name,
+// or declines. An artist with a folder but NO fanart in it is indistinguishable
+// from a folder on a mount that is down, so it is treated as unknown, never as
+// "no local images". tier names the caller in the messages.
+func (p *Publisher) discoverFanartFolder(ctx context.Context, dir, primary, tier string) ([]string, error) {
+	if dir == "" {
+		return nil, &pruneSkipError{PruneSkipNoLocalFolder, tier + " tier skipped: artist has no local image folder"}
+	}
+	paths, err := img.DiscoverFanart(ctx, dir, primary)
+	if err != nil {
+		return nil, fmt.Errorf("%s tier skipped: listing local fanart: %w", tier, err)
+	}
+	if len(paths) == 0 {
+		return nil, &pruneSkipError{PruneSkipEmptyLocalFolder, tier + " tier skipped: no local fanart found in the artist folder"}
+	}
+	return paths, nil
+}
+
 // checkNoProtectedFanart errors when any fanart row is locked or user-set, or
 // when that cannot be read.
 func (p *Publisher) checkNoProtectedFanart(ctx context.Context, artistID string) error {
+	_, err := p.fanartProtection(ctx, artistID, "perceptual")
+	return err
+}
+
+// fanartProtection is checkNoProtectedFanart for any tier: it errors when a
+// fanart row is locked or user-set, or the rows cannot be read, and otherwise
+// returns how many fanart rows record an existing file.
+func (p *Publisher) fanartProtection(ctx context.Context, artistID, tier string) (recorded int, err error) {
 	if p.artistImages == nil {
-		p.logger.Error("platform backdrop prune: artist image reader not wired; perceptual tier unavailable")
-		return fmt.Errorf("perceptual tier skipped: fanart protection state unavailable")
+		p.logger.Error("platform backdrop prune: artist image reader not wired; " + tier + " tier unavailable")
+		return 0, fmt.Errorf("%s tier skipped: fanart protection state unavailable", tier)
 	}
 	imgs, err := p.artistImages.GetImagesForArtist(ctx, artistID)
 	if err != nil {
-		return fmt.Errorf("perceptual tier skipped: reading fanart protection state: %w", err)
+		return 0, fmt.Errorf("%s tier skipped: reading fanart protection state: %w", tier, err)
 	}
 	for i := range imgs {
-		if im := &imgs[i]; im.ImageType == "fanart" && (im.Locked || im.Source == artist.ImageSourceUser) {
-			return &pruneSkipError{PruneSkipProtectedFanart, "perceptual tier skipped: artist has locked or user-set fanart"}
+		im := &imgs[i]
+		if im.ImageType != "fanart" {
+			continue
+		}
+		if im.Locked || im.Source == artist.ImageSourceUser {
+			return 0, &pruneSkipError{PruneSkipProtectedFanart, tier + " tier skipped: artist has locked or user-set fanart"}
+		}
+		// A row with Exists=false (a placeholder or low-res note) records no file.
+		if im.Exists {
+			recorded++
 		}
 	}
-	return nil
+	return recorded, nil
 }
 
 // pruneOneArtist detects and deletes redundant backdrops for one artist
@@ -1035,7 +1103,8 @@ func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *
 	// the rule read the artist as clean while the copies were still there.
 	unlock := p.lockPhashTargetQuiet(pid.ConnectionID, pid.PlatformArtistID)
 	defer unlock()
-	redundant, total, perceptualErr, detErr := detectBackdropRedundancy(ctx, client, pid.PlatformArtistID, opts)
+	scan, detErr := scanBackdrops(ctx, client, pid.PlatformArtistID, opts)
+	redundant, total, perceptualErr := scan.redundant, scan.total, scan.perceptualErr
 	if perceptualErr != nil {
 		p.logger.Warn("platform backdrop prune: perceptual tier skipped for connection",
 			slog.String("artist_id", a.ID), slog.String("connection", conn.Name), slog.String("error", perceptualErr.Error()))
