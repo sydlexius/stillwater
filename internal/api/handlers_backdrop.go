@@ -247,7 +247,8 @@ func (r *Router) hashPlatformBackdrop(ctx context.Context, client backdropClient
 // GET /api/v1/artists/{id}/platform-backdrops/{connectionId}/{index}/thumbnail
 //
 // The optional sha256 query parameter (the listing sets it) makes the bytes
-// conditional: served only on a match, else 409. Only such a verified response
+// conditional: served only on a match, else 412 (the same status the assign
+// action gives a changed image). Only such a verified response
 // is cacheable; an index alone does not identify an image, so everything else,
 // errors included, is no-store (#3701).
 func (r *Router) handlePlatformBackdropThumbnail(w http.ResponseWriter, req *http.Request) {
@@ -320,7 +321,7 @@ func (r *Router) handlePlatformBackdropThumbnail(w http.ResponseWriter, req *htt
 
 	if verify {
 		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != wantDigest {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "backdrop changed since the list was loaded; reload the list"})
+			writeJSON(w, http.StatusPreconditionFailed, map[string]string{"error": "backdrop changed since the list was loaded; reload the list"})
 			return
 		}
 		w.Header().Set("Cache-Control", "private, max-age=3600")
@@ -454,7 +455,9 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 			slog.String("artist_id", artistID),
 			slog.String("connection_id", body.ConnectionID),
 			slog.Int("platform_index", body.PlatformIndex))
-		writeJSON(w, http.StatusConflict, map[string]string{
+		// 412, not 409: 409 on this endpoint means "writes paused" and carries
+		// the structured ConflictWriteBlock body clients key off (#3704).
+		writeJSON(w, http.StatusPreconditionFailed, map[string]string{
 			"error": i18n.TFromCtx(req.Context()).T("image.msg_assign_backdrop_changed"),
 		})
 		return
