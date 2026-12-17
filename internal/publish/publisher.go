@@ -299,6 +299,15 @@ type Publisher struct {
 	// double delete or a duplicate upload. See lockPhashTarget in
 	// phash_platform.go. Keyed lazily; entries are cheap and never removed.
 	phashTargetLocks sync.Map
+
+	// pushLedger records the fanart bytes this publisher landed on Emby (#3175).
+	// pushLedgerNilOnce makes the "ledger not wired" error log once, not per push.
+	pushLedger        FanartPushLedger
+	pushLedgerNilOnce sync.Once
+	// ledgerWriteTimeout overrides defaultLedgerWriteTimeout when non-zero.
+	// Tests shrink it so an expiry is provable without a real multi-second wait.
+	ledgerWriteTimeout time.Duration
+
 	// backdropWriteObserver, when set, is told about every write-intent lock
 	// of a backdrop target. See lockPhashTarget.
 	backdropWriteObserver atomic.Pointer[func(connectionID, platformArtistID string)]
@@ -436,6 +445,153 @@ func (p *Publisher) SetCollisionNotifier(n *collision.Notifier, idx FanartIdenti
 	if p != nil {
 		p.collisionNotifier = n
 		p.fanartIdentity = idx
+	}
+}
+
+// FanartPushLedger records that Stillwater pushed exact fanart bytes to a
+// platform item, so a later cleanup can tell Stillwater-written images from
+// ones an operator added (#3175). *pushledger.Ledger implements it.
+type FanartPushLedger interface {
+	Record(ctx context.Context, connectionID, serverURL, platformArtistID, contentHash string) error
+}
+
+// defaultLedgerWriteTimeout bounds one direct ledger write, or a whole
+// flushFanartLedger of any number of rows. The writes run
+// when the push is finishing (after the post-push repair, see fanartLedgerBatch),
+// and the database has a single connection, so an unbounded wait would hold up
+// the push's return and every other caller queued behind that connection.
+const defaultLedgerWriteTimeout = 5 * time.Second
+
+// SetFanartPushLedger wires the push ledger. Set after construction, before the
+// first push. Leaving it unset is a wiring bug: recording then no-ops and logs
+// an error once (see recordFanartPush).
+func (p *Publisher) SetFanartPushLedger(l FanartPushLedger) {
+	if p != nil {
+		p.pushLedger = l
+	}
+}
+
+// landedFanart is one fanart upload that affirmatively landed on an Emby item.
+type landedFanart struct {
+	artist *artist.Artist
+	conn   *connection.Connection
+	pid    artist.PlatformID
+	data   []byte // the exact bytes sent; hashed when the row is written
+	// serverURL is conn.URL captured when the upload was noted. The row is
+	// written later, after the repair, so the label must not be read from conn
+	// then: an edit to the connection in between must not relabel bytes the OLD
+	// server received with the NEW URL.
+	serverURL string
+}
+
+// fanartLedgerBatch collects the uploads that landed during one push so the
+// ledger rows can be written AFTER the post-push repair (repairAfterPush).
+//
+// WHY NOT WRITE AT UPLOAD TIME. The repair's first pass runs the instant the
+// last upload returns and may rewrite the local image from captured bytes. A
+// database write placed between the upload and that pass lengthens the window
+// in which the operator can save a new crop that the repair then overwrites. So
+// the upload sites only note what landed (cheap, in memory) and the push flushes
+// the batch once the repair is done. The bytes are still the exact bytes sent
+// and are only noted on an affirmative landing; the flush adds no new judgment.
+//
+// Not safe for concurrent use: one push builds one batch and its peers are
+// walked sequentially.
+type fanartLedgerBatch struct {
+	landed []landedFanart
+}
+
+// noteFanartLanded queues one landed upload on b. With a nil batch there is no
+// repair scope to wait for (a direct caller of the upload helpers), so it
+// records immediately rather than dropping the row.
+func (p *Publisher) noteFanartLanded(ctx context.Context, b *fanartLedgerBatch, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, data []byte) {
+	serverURL := ""
+	if conn != nil {
+		serverURL = conn.URL
+	}
+	if b == nil {
+		p.recordFanartPush(ctx, a, conn, serverURL, pid, data)
+		return
+	}
+	b.landed = append(b.landed, landedFanart{artist: a, conn: conn, pid: pid, data: data, serverURL: serverURL})
+}
+
+// flushFanartLedger writes the queued rows under ONE shared deadline, so a busy
+// database delays the push by at most one ledger timeout however many rows are
+// queued. Once it passes, the remaining rows are skipped under ONE warning that
+// counts them (a missing row is the safe side); a plain error on one row does
+// not stop the rest. recordFanartRow applies the Emby gate and logs errors.
+func (p *Publisher) flushFanartLedger(ctx context.Context, b *fanartLedgerBatch) {
+	if p == nil || b == nil {
+		return
+	}
+	wctx, cancel := p.ledgerWriteContext(ctx)
+	defer cancel()
+	for i := range b.landed {
+		if wctx.Err() != nil {
+			p.logger.Warn("push ledger write deadline passed; the remaining rows were not recorded",
+				slog.Int("rows_not_recorded", len(b.landed)-i))
+			break
+		}
+		l := &b.landed[i] // by pointer: the struct is large enough that copying it per row is wasteful
+		p.recordFanartRow(wctx, l.artist, l.conn, l.serverURL, l.pid, l.data)
+	}
+	b.landed = nil
+}
+
+// ledgerWriteContext returns the context for ledger writes. WithoutCancel: the
+// bytes already landed, so a caller that cancels now (an aborted request, a
+// shutdown) must not lose the record. It also drops the caller's deadline, so
+// WithTimeout puts a finite bound back.
+func (p *Publisher) ledgerWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := defaultLedgerWriteTimeout
+	if p.ledgerWriteTimeout > 0 {
+		timeout = p.ledgerWriteTimeout
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+}
+
+// recordFanartPush notes in the push ledger that data, the EXACT bytes just
+// sent, landed on the platform item. Call it only after an affirmative landing:
+// a clean upload, or a verified-landed upload that returned an error. Never call
+// it for bytes read back from a platform (a restore), since that would credit an
+// operator's image to Stillwater.
+//
+// Only connections that replace by index (Emby) are recorded. Jellyfin appends
+// and resyncs the whole set, so a per-image ledger has no meaning there.
+//
+// serverURL is the URL of the server the bytes were sent to (the uploading
+// connection's URL when the upload was noted); rows are scoped to it, so a later
+// URL edit starts with no proof. It is never logged.
+//
+// It never fails the push: the bytes already landed, and a missing row only
+// means the image is later treated as not Stillwater's, which is the safe side.
+func (p *Publisher) recordFanartPush(ctx context.Context, a *artist.Artist, conn *connection.Connection, serverURL string, pid artist.PlatformID, data []byte) {
+	if p == nil {
+		return
+	}
+	wctx, cancel := p.ledgerWriteContext(ctx)
+	defer cancel()
+	p.recordFanartRow(wctx, a, conn, serverURL, pid, data)
+}
+
+// recordFanartRow is recordFanartPush's body, under the caller's bounded,
+// cancellation-detached context so a batch can share one deadline.
+func (p *Publisher) recordFanartRow(wctx context.Context, a *artist.Artist, conn *connection.Connection, serverURL string, pid artist.PlatformID, data []byte) {
+	if conn == nil || !connection.SupportsIndexedBackdropReplace(conn.Type) {
+		return
+	}
+	if p.pushLedger == nil {
+		p.pushLedgerNilOnce.Do(func() {
+			p.logger.Error("fanart push ledger not wired; Emby pushes are not being recorded")
+		})
+		return
+	}
+	if err := p.pushLedger.Record(wctx, pid.ConnectionID, serverURL, pid.PlatformArtistID, img.ContentHash(data)); err != nil {
+		p.logger.Warn("recording fanart push in the ledger; the push itself succeeded",
+			slog.String("connection", conn.Name), slog.String("platform_artist_id", pid.PlatformArtistID),
+			slog.String("artist_id", a.ID), slog.String("artist", artistDisplayName(a)),
+			slog.String("error", err.Error()))
 	}
 }
 
@@ -1096,6 +1252,10 @@ func (p *Publisher) syncImageToPlatforms(ctx context.Context, a *artist.Artist, 
 		previousFanartData = p.previousFanartPrimaryData(ctx, dir, filepath.Base(filePath))
 	}
 
+	// Landed fanart uploads are queued here and written to the push ledger
+	// after the repair below, not during the loop; see fanartLedgerBatch.
+	ledger := &fanartLedgerBatch{}
+
 	for _, pid := range platformIDs {
 		conn, connErr := p.connectionService.GetByID(ctx, pid.ConnectionID)
 		if connErr != nil {
@@ -1118,7 +1278,7 @@ func (p *Publisher) syncImageToPlatforms(ctx context.Context, a *artist.Artist, 
 		//
 		// #3125: fanart routes through a different call than the other three
 		// image types; see uploadOneImageForSync's doc comment for why.
-		uploaded, warn := p.uploadOneImageForSync(ctx, a, pid, conn, imageType, data, ct, previousFanartData)
+		uploaded, warn := p.uploadOneImageForSync(ctx, a, pid, conn, imageType, data, ct, previousFanartData, ledger)
 		if uploaded {
 			uploadedTo = append(uploadedTo, conn.Name)
 		}
@@ -1158,6 +1318,9 @@ func (p *Publisher) syncImageToPlatforms(ctx context.Context, a *artist.Artist, 
 			p.reassertLocalImage(ctx, a, imageType, filePath, data, snapMod, push, uploadedTo, scope)
 		})
 	}
+	// The ledger write goes AFTER the repair so it cannot lengthen the window
+	// before the repair's first pass (which may rewrite the local image).
+	p.flushFanartLedger(ctx, ledger)
 	return warnings
 }
 
@@ -1218,9 +1381,9 @@ func (p *Publisher) syncImageToPlatforms(ctx context.Context, a *artist.Artist, 
 // the OLD primary before authorizing an overwrite; see its doc comment for
 // the full three-outcome (noop/index/append) decision and why "cannot
 // identify" falls back to append rather than guessing.
-func (p *Publisher) uploadOneImageForSync(ctx context.Context, a *artist.Artist, pid artist.PlatformID, conn *connection.Connection, imageType string, data []byte, ct string, previousFanartData []byte) (uploaded bool, warning string) {
+func (p *Publisher) uploadOneImageForSync(ctx context.Context, a *artist.Artist, pid artist.PlatformID, conn *connection.Connection, imageType string, data []byte, ct string, previousFanartData []byte, ledger *fanartLedgerBatch) (uploaded bool, warning string) {
 	if imageType == "fanart" {
-		return p.uploadFanartForSync(ctx, a, pid, conn, data, ct, previousFanartData)
+		return p.uploadFanartForSync(ctx, a, pid, conn, data, ct, previousFanartData, ledger)
 	}
 
 	uploader := newImageUploader(conn, p.logger)
@@ -1243,7 +1406,7 @@ func (p *Publisher) uploadOneImageForSync(ctx context.Context, a *artist.Artist,
 // append -- accepting one duplicate rather than risking a destroyed
 // bystander -- when neither holds. See uploadOneImageForSync's doc comment
 // for the full defect this guards against.
-func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, pid artist.PlatformID, conn *connection.Connection, data []byte, ct string, previousFanartData []byte) (uploaded bool, warning string) {
+func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, pid artist.PlatformID, conn *connection.Connection, data []byte, ct string, previousFanartData []byte, ledger *fanartLedgerBatch) (uploaded bool, warning string) {
 	client := newFanartReplaceClient(conn, p.logger)
 	if client == nil {
 		// Mirror the non-indexed nil-uploader handling: warn loudly and skip
@@ -1328,6 +1491,7 @@ func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, p
 			p.notifyPushFailure(pid.ConnectionID, conn.Name, classifyPushErr(uploadErr), a.ID, artistDisplayName(a), pushOpImageUpload, uploadErr)
 			return true, truncateWarning(fmt.Sprintf("%s (%s): image upload failed", conn.Name, conn.Type))
 		}
+		p.noteFanartLanded(ctx, ledger, a, conn, pid, data)
 		return true, ""
 	default: // fanartTargetAppend
 		// LOUD, not silent: this is the one case where the fix cannot do
@@ -1341,6 +1505,9 @@ func (p *Publisher) uploadFanartForSync(ctx context.Context, a *artist.Artist, p
 			p.notifyPushFailure(pid.ConnectionID, conn.Name, classifyPushErr(uploadErr), a.ID, artistDisplayName(a), pushOpImageUpload, uploadErr)
 			return true, truncateWarning(fmt.Sprintf("%s (%s): image upload failed", conn.Name, conn.Type))
 		}
+		// The append landed (UploadImage returned nil), so record the exact
+		// bytes sent; a failed append returned above and records nothing.
+		p.noteFanartLanded(ctx, ledger, a, conn, pid, data)
 		return true, ""
 	}
 }
@@ -2642,6 +2809,14 @@ func (p *Publisher) syncAllFanartToPlatforms(ctx context.Context, a *artist.Arti
 	// Declared above BOTH deferred closures, since both close over it.
 	var uploadedTo []string
 
+	// Landed Emby uploads are queued here and written to the push ledger by the
+	// FIRST defer registered below. Defers run LIFO, so that one runs LAST, after
+	// the deferred repairAfterPush (and the #3177 advisory): the ledger write
+	// never lengthens the window before the repair's first pass, which may rewrite
+	// a local file from captured bytes. See fanartLedgerBatch.
+	ledger := &fanartLedgerBatch{}
+	defer p.flushFanartLedger(ctx, ledger)
+
 	// #3177: warn ONCE per push per artist -- not once per file and not once
 	// per connected platform -- that extrafanart/ is non-empty. A NOTICE only:
 	// nothing in extrafanart/ is part of fanartPaths/snapshot and nothing here
@@ -2786,6 +2961,7 @@ func (p *Publisher) syncAllFanartToPlatforms(ctx context.Context, a *artist.Arti
 			identityIdx: fanartIdentityIdx,
 			notified:    collisionNotified,
 			reader:      newBackdropReader(conn, p.logger),
+			ledger:      ledger,
 		})
 		uploadedTo = appendIfAttempted(uploadedTo, conn.Name, attempted)
 		warnings = append(warnings, peerWarnings...)
@@ -2942,6 +3118,9 @@ type fanartUpload struct {
 	// error (#3126) can be told apart from a genuine failure BY CONTENT.
 	// Recovery is armed only for Emby (see uploadFanartSet); nil disables it.
 	reader connection.BackdropReader
+	// ledger collects the uploads that landed, for a write after the post-push
+	// repair. nil records each row immediately (direct callers only).
+	ledger *fanartLedgerBatch
 }
 
 // newBackdropReader is a test seam over embyBackdropReader, so a test can serve
@@ -3161,11 +3340,13 @@ func (p *Publisher) uploadFanartSetIssued(ctx context.Context, u fanartUpload) (
 		uploadErr := u.uploader.UploadImageAtIndex(ctx, u.pid.PlatformArtistID, "fanart", idx, data, ct)
 		if uploadErr == nil {
 			p.recordUpload(cache, &trackedCount, idx, data, canRead)
+			p.noteFanartLanded(ctx, u.ledger, u.artist, u.conn, u.pid, data)
 			continue
 		}
 		if pastCount {
 			landed, count, readFailed := p.confirmLanded(ctx, u, cache, data, idx, uploadErr)
 			if landed {
+				p.noteFanartLanded(ctx, u.ledger, u.artist, u.conn, u.pid, data)
 				trackedCount = count
 				continue
 			}

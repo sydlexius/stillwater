@@ -111,28 +111,24 @@ func (r *Router) handleCreateLibrary(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusCreated, lib)
 }
 
-// handleUpdateLibrary updates an existing library.
-// PUT /api/v1/libraries/{id}
-func (r *Router) handleUpdateLibrary(w http.ResponseWriter, req *http.Request) {
-	id := req.PathValue("id")
-	existing, err := r.libraryService.GetByID(req.Context(), id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "library not found"})
-		return
-	}
+// libraryUpdateBody carries the optional fields of a library update. Pointer
+// fields distinguish "absent" (preserve existing value) from a zero value.
+type libraryUpdateBody struct {
+	Name           string `json:"name"`
+	Path           string `json:"path"`
+	Type           string `json:"type"`
+	FSWatch        *int   `json:"fs_watch"`
+	FSPollInterval *int   `json:"fs_poll_interval"`
+	NFOLockData    *bool  `json:"nfo_lock_data"`
+}
 
-	var body struct {
-		Name           string `json:"name"`
-		Path           string `json:"path"`
-		Type           string `json:"type"`
-		FSWatch        *int   `json:"fs_watch"`
-		FSPollInterval *int   `json:"fs_poll_interval"`
-		NFOLockData    *bool  `json:"nfo_lock_data"`
-	}
+// parseLibraryUpdateBody decodes a JSON or form request into a
+// libraryUpdateBody. A non-empty message means the request is invalid (400).
+func parseLibraryUpdateBody(req *http.Request) (libraryUpdateBody, string) {
+	var body libraryUpdateBody
 	if strings.HasPrefix(req.Header.Get("Content-Type"), "application/json") {
 		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-			return
+			return body, "invalid request body"
 		}
 	} else {
 		body.Name = req.FormValue("name")
@@ -154,15 +150,28 @@ func (r *Router) handleUpdateLibrary(w http.ResponseWriter, req *http.Request) {
 			} else if parsed, err := strconv.ParseBool(raw); err == nil {
 				v = parsed
 			} else {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nfo_lock_data must be a boolean"})
-				return
+				return body, "nfo_lock_data must be a boolean"
 			}
 			body.NFOLockData = &v
 		}
 	}
+	return body, ""
+}
 
-	if body.Name != "" {
-		existing.Name = body.Name
+// handleUpdateLibrary updates an existing library.
+// PUT /api/v1/libraries/{id}
+func (r *Router) handleUpdateLibrary(w http.ResponseWriter, req *http.Request) {
+	id := req.PathValue("id")
+	existing, err := r.libraryService.GetByID(req.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "library not found"})
+		return
+	}
+
+	body, errMsg := parseLibraryUpdateBody(req)
+	if errMsg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+		return
 	}
 	if body.Path != "" {
 		cleanPath, pathErr := library.ValidatePath(body.Path)
@@ -176,30 +185,9 @@ func (r *Router) handleUpdateLibrary(w http.ResponseWriter, req *http.Request) {
 		}
 		existing.Path = cleanPath
 	}
-	if body.Type != "" {
-		if body.Type != library.TypeRegular {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "type must be 'regular'"})
-			return
-		}
-		existing.Type = body.Type
-	}
-	if body.FSWatch != nil {
-		v := *body.FSWatch
-		if v < 0 || v > 3 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fs_watch must be 0-3"})
-			return
-		}
-		existing.FSWatch = v
-	}
-	if body.FSPollInterval != nil {
-		if !library.IsValidPollInterval(*body.FSPollInterval) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fs_poll_interval must be 60, 300, 900, or 1800"})
-			return
-		}
-		existing.FSPollInterval = *body.FSPollInterval
-	}
-	if body.NFOLockData != nil {
-		existing.NFOLockData = *body.NFOLockData
+	if errMsg := applyLibraryUpdate(existing, body); errMsg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+		return
 	}
 
 	if err := r.libraryService.Update(req.Context(), existing); err != nil {
@@ -210,6 +198,41 @@ func (r *Router) handleUpdateLibrary(w http.ResponseWriter, req *http.Request) {
 
 	r.populateFSNotifySupportedPtr(existing)
 	writeJSON(w, http.StatusOK, existing)
+}
+
+// applyLibraryUpdate copies the supplied fields onto existing and validates
+// type, fs_watch and fs_poll_interval. The path is NOT validated here: the
+// handler (handleUpdateLibrary) validates it first, so a bad path is reported
+// ahead of any other bad field. A non-empty message means a field was invalid
+// (400); existing may be partially modified in that case and must be discarded
+// by the caller.
+func applyLibraryUpdate(existing *library.Library, body libraryUpdateBody) string {
+	if body.Name != "" {
+		existing.Name = body.Name
+	}
+	if body.Type != "" {
+		if body.Type != library.TypeRegular {
+			return "type must be 'regular'"
+		}
+		existing.Type = body.Type
+	}
+	if body.FSWatch != nil {
+		v := *body.FSWatch
+		if v < 0 || v > 3 {
+			return "fs_watch must be 0-3"
+		}
+		existing.FSWatch = v
+	}
+	if body.FSPollInterval != nil {
+		if !library.IsValidPollInterval(*body.FSPollInterval) {
+			return "fs_poll_interval must be 60, 300, 900, or 1800"
+		}
+		existing.FSPollInterval = *body.FSPollInterval
+	}
+	if body.NFOLockData != nil {
+		existing.NFOLockData = *body.NFOLockData
+	}
+	return ""
 }
 
 // handlePatchLibrary applies a partial update to an existing library.
