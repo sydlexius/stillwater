@@ -99,6 +99,15 @@ func TestParseSettingsImportRequest(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			// The HTTP server removes multipart temp files after a handler returns;
+			// a direct call to the parser does not, so clean up here.
+			t.Cleanup(func() {
+				if tc.req.MultipartForm != nil {
+					if err := tc.req.MultipartForm.RemoveAll(); err != nil {
+						t.Errorf("remove multipart temp files: %v", err)
+					}
+				}
+			})
 			envelope, passphrase, fallback, status, msg := parseSettingsImportRequest(tc.req)
 			if status != tc.wantStatus || msg != tc.wantMsg {
 				t.Fatalf("got (%d, %q), want (%d, %q)", status, msg, tc.wantStatus, tc.wantMsg)
