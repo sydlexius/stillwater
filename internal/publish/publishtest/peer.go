@@ -83,6 +83,7 @@ type Peer struct {
 	writes    int // successful POST and DELETE, so a pass that touches nothing is provable
 	deletes   int // successful DELETE alone, so a path that must never delete is provable (#3147)
 	staleLag  int // how many slots the reported count trails the real list
+	ignoring  int // DELETE calls still to answer 204 without removing anything (IgnoreDeletes)
 	faults    []fault
 	log       []Request
 }
@@ -203,6 +204,11 @@ func (p *Peer) handleBackdrop(w http.ResponseWriter, r *http.Request, idx int) (
 			http.NotFound(w, r)
 			return http.StatusNotFound, false
 		}
+		if p.ignoring > 0 {
+			p.ignoring--
+			w.WriteHeader(http.StatusNoContent) // accepted, but nothing changes
+			return http.StatusNoContent, false
+		}
 		p.writes++
 		p.deletes++
 		p.data = append(p.data[:idx], p.data[idx+1:]...)
@@ -240,6 +246,14 @@ func (p *Peer) InjectFault(method string, index, times int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.faults = append(p.faults, fault{method: method, index: index, remaining: times})
+}
+
+// IgnoreDeletes makes the next `times` in-range DELETE calls answer 204 but change
+// nothing, the way a peer that silently drops a write does.
+func (p *Peer) IgnoreDeletes(times int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ignoring = times
 }
 
 // SetStaleCount makes the reported backdrop count trail the real list by lag

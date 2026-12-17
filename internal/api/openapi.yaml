@@ -4134,17 +4134,29 @@ paths:
                   platform_deleted:
                     type: integer
                     description: >-
-                      Mirrored backdrops actually deleted from platforms.
+                      Mirrored backdrops CONFIRMED removed from platforms: the
+                      matches that were there before the delete minus those
+                      still there on a re-read. A delete the server accepted but
+                      ignored counts 0. Zero when the re-read failed.
                   platform_failures:
                     type: array
                     description: >-
                       Platform deletes that failed. The local removal still
                       stands; the platform may still hold the polluted picture.
-                      Error text is scrubbed of credentials. connection_id is
-                      empty when the whole platform step failed.
+                      There is one item per backdrop and connection (not
+                      deduplicated), each naming the artist and file. error is
+                      one of a small set of fixed messages, never raw platform
+                      text. connection_id is empty when the whole platform step
+                      failed.
                     items:
                       type: object
                       properties:
+                        artist_id:
+                          type: string
+                          description: The artist the backdrop belongs to.
+                        file_name:
+                          type: string
+                          description: The backdrop's file name before the back-out.
                         connection_id:
                           type: string
                         error:
@@ -4384,7 +4396,8 @@ paths:
         index-free -- the recorded slot ordinal is stale by construction and is
         never used as a write target. Each entry lands in exactly one of three
         states: restored (bytes written back), already_present (a byte-identical
-        copy was already on disk, so the entry was consumed), or needs_review (a
+        copy was already on disk; a local-disk outcome, and the entry is
+        consumed only when the platform restore also succeeded), or needs_review (a
         surviving slot merely RESEMBLES the quarantined picture, so restoring was
         declined and the entry retained for a human to decide -- this is NOT
         success). Idempotent: an interrupted restore can be re-run. Singleton:
@@ -4424,7 +4437,9 @@ paths:
                     type: integer
                     description: >-
                       Entries whose byte-identical copy was already on disk, so
-                      nothing was written and the entry was consumed.
+                      nothing was written locally. A local-disk outcome only:
+                      the entry is consumed only when the platform restore also
+                      succeeded.
                   needs_review:
                     type: integer
                     description: >-
@@ -4451,12 +4466,21 @@ paths:
                     description: >-
                       Platform re-uploads that failed. The local restore still
                       stands, but the quarantine entry is kept, so running the
-                      restore again retries the platform re-upload.
-                      Error text is scrubbed of credentials. connection_id is
-                      empty when the whole platform step failed.
+                      restore again retries the platform re-upload. There is
+                      one item per backdrop and connection (not deduplicated),
+                      each naming the artist and file. error is one of a small
+                      set of fixed messages, never raw platform text.
+                      connection_id is empty when the whole platform step
+                      failed.
                     items:
                       type: object
                       properties:
+                        artist_id:
+                          type: string
+                          description: The artist the backdrop belongs to.
+                        file_name:
+                          type: string
+                          description: The quarantined backdrop's original file name.
                         connection_id:
                           type: string
                         error:

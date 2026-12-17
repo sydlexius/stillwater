@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -196,26 +198,6 @@ func TestRemediatePHashMismatches_ExpectRequiresSingleArtist(t *testing.T) {
 	}
 }
 
-// TestScrubPlatformError: credentials in a URL never reach the API client, and
-// the message is length-bounded.
-func TestScrubPlatformError(t *testing.T) {
-	got := scrubPlatformError(`Get "http://emby.local/Items?api_key=SUPERSECRET&x=1": connection refused`)
-	if strings.Contains(got, "SUPERSECRET") || !strings.Contains(got, "api_key=REDACTED") {
-		t.Errorf("api key not scrubbed: %q", got)
-	}
-	for _, in := range []string{
-		"X-Emby-Token: HDRSECRET", "x-mediabrowser-token:HDRSECRET trailing",
-		`Authorization: MediaBrowser Token="HDRSECRET", Client="x"`, `MediaBrowser Token = "HDRSECRET"`,
-	} {
-		if out := scrubPlatformError(in); strings.Contains(out, "HDRSECRET") {
-			t.Errorf("credential survived scrubbing %q -> %q", in, out)
-		}
-	}
-	if long := scrubPlatformError(strings.Repeat("x", 1000)); len(long) > 310 {
-		t.Errorf("message not bounded: %d bytes", len(long))
-	}
-}
-
 // TestPHashRepair_ReportsPlatformOutcome drives a back-out and its restore
 // against an Emby-behaving publishtest.Peer that mirrors artist A's three
 // backdrops, and checks the reported counters against the peer's STATE.
@@ -305,10 +287,26 @@ type faultFront struct {
 	failDelete atomic.Bool
 	failPost   atomic.Bool
 	body       string
+	// onDelete, when set, runs before each DELETE is served.
+	onDelete atomic.Pointer[func()]
+	// failReadsAfterDelete makes every backdrop GET fail once a DELETE has been
+	// served, so only the re-read that verifies a delete breaks.
+	failReadsAfterDelete atomic.Bool
+	deleted              atomic.Bool
 }
 
 func (f *faultFront) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (r.Method == http.MethodDelete && f.failDelete.Load()) || (r.Method == http.MethodPost && f.failPost.Load()) {
+		http.Error(w, f.body, http.StatusInternalServerError)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		if fn := f.onDelete.Load(); fn != nil {
+			(*fn)()
+		}
+		f.deleted.Store(true)
+	}
+	if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/Images/Backdrop") && f.failReadsAfterDelete.Load() && f.deleted.Load() {
 		http.Error(w, f.body, http.StatusInternalServerError)
 		return
 	}
@@ -325,6 +323,13 @@ type platformRig struct {
 
 func newPlatformRig(t *testing.T, failBody, status string) *platformRig {
 	t.Helper()
+	return newPlatformRigWith(t, failBody, status, seedPollutedLibrary, 0, 1, 2)
+}
+
+// newPlatformRigWith builds the rig over a chosen library; the peer holds one
+// backdrop per variant, in order.
+func newPlatformRigWith(t *testing.T, failBody, status string, seed func(*testing.T, *sql.DB) string, variants ...int) *platformRig {
+	t.Helper()
 	e, db := newDupTestEngine(t)
 	svc := artist.NewService(db)
 	enc, _, err := encryption.NewEncryptor("")
@@ -333,8 +338,12 @@ func newPlatformRig(t *testing.T, failBody, status string) *platformRig {
 	}
 	connSvc := connection.NewService(db, enc)
 	pub := publish.New(publish.Deps{ArtistService: svc, ConnectionService: connSvc, Logger: testLogger()})
-	dirA := seedPollutedLibrary(t, db)
-	peer := publishtest.NewPeer(connection.TypeEmby, [][]byte{pollutionJPEG(t, 0), pollutionJPEG(t, 1), pollutionJPEG(t, 2)})
+	dirA := seed(t, db)
+	var seedData [][]byte
+	for _, v := range variants {
+		seedData = append(seedData, pollutionJPEG(t, v))
+	}
+	peer := publishtest.NewPeer(connection.TypeEmby, seedData)
 	front := &faultFront{peer: peer, body: failBody}
 	srv := httptest.NewServer(front)
 	t.Cleanup(srv.Close)
@@ -358,23 +367,36 @@ func (r *platformRig) restoreFailures(t *testing.T, op string) []PHashPlatformFa
 	return res.PlatformFailures
 }
 
-// TestPHashRepair_PlatformErrorsAreScrubbedPerConnection sends a credential in
-// every form through a REAL per-connection failure, pinning the call sites.
-func TestPHashRepair_PlatformErrorsAreScrubbedPerConnection(t *testing.T) {
-	const body = `api_key=SECRET X-Emby-Token: SECRET Authorization: MediaBrowser Token="SECRET"`
+// TestPHashRepair_PlatformErrorsNeverEchoPeerText has the peer echo a token in
+// both header shapes (JSON and Authorization: Bearer) in its error body, for the
+// delete AND the restore, and requires that neither the secret nor the raw body
+// appears anywhere in the marshaled result: the message is a fixed constant.
+func TestPHashRepair_PlatformErrorsNeverEchoPeerText(t *testing.T) {
+	const body = `{"X-Emby-Token":"SECRET"} Authorization: Bearer SECRET api_key=SECRET`
 	for _, phase := range []string{"remediate", "restore"} {
 		t.Run(phase, func(t *testing.T) {
 			rig := newPlatformRig(t, body, "ok")
 			rig.front.failDelete.Store(phase == "remediate")
 			rem := remediateA(t, rig.p, PHashRemediateOpts{})
-			got := rem.PlatformFailures
+			var res any = rem
+			got, want := rem.PlatformFailures, publish.MsgDeleteFailed
 			if phase == "restore" {
 				rig.front.failPost.Store(true)
-				got = rig.restoreFailures(t, rem.OpID)
+				rr, err := rig.p.RestorePHashQuarantine(context.Background(), "art-a", rem.OpID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, got, want = rr, rr.PlatformFailures, publish.MsgUploadFailed
 			}
-			// REDACTED proves the credential reached the scrubber.
-			if len(got) != 1 || got[0].ConnectionID == "" || !strings.Contains(got[0].Error, "REDACTED") || strings.Contains(got[0].Error, "SECRET") {
-				t.Errorf("platform_failures = %+v, want one attributed failure with no SECRET", got)
+			raw, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), "SECRET") || strings.Contains(string(raw), "api_key") {
+				t.Errorf("peer text leaked into the result: %s", raw)
+			}
+			if len(got) != 1 || got[0].ConnectionID != rig.conn.ID || got[0].Error != want {
+				t.Errorf("platform_failures = %+v, want one on %s with the fixed message %q", got, rig.conn.ID, want)
 			}
 		})
 	}
@@ -396,8 +418,9 @@ func TestPHashRepair_PlatformPassErrorIsOneUnattributedFailure(t *testing.T) {
 				rig.p.publisher = unwired
 				got = rig.restoreFailures(t, rem.OpID)
 			}
-			if len(got) != 1 || got[0].ConnectionID != "" || got[0].Error == "" {
-				t.Errorf("platform_failures = %+v, want exactly one with an empty connection_id", got)
+			want := map[string]string{"remediate": msgRemediatePassFailed, "restore": msgRestorePassFailed}[phase]
+			if len(got) != 1 || got[0].ConnectionID != "" || got[0].Error != want || got[0].ArtistID != "art-a" || got[0].FileName == "" {
+				t.Errorf("platform_failures = %+v, want exactly one attributed to the backdrop, no connection_id, fixed message %q", got, want)
 			}
 		})
 	}
@@ -434,5 +457,238 @@ func TestPHashRestore_PlatformFailureKeepsEntryThenRetries(t *testing.T) {
 	if e, n := state(); res.AlreadyPresent != 1 || res.PlatformRestored != 1 || e != 0 || n != 3 {
 		t.Errorf("retry: already_present=%d platform_restored=%d entries=%d peer=%d, want 1, 1, 0, 3",
 			res.AlreadyPresent, res.PlatformRestored, e, n)
+	}
+}
+
+// seedTwoPollutedLibrary: artist A holds variants 0..3 at slots 0..3, and slots
+// 1 and 3 are pollution (artist B holds the same pictures). Returns A's dir.
+func seedTwoPollutedLibrary(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	dirA, dirB := t.TempDir(), t.TempDir()
+	seedRepairArtist(t, db, "art-a", "Artist A", dirA)
+	seedRepairArtist(t, db, "art-b", "Artist B", dirB)
+	for slot, name := range []string{"fanart.jpg", "fanart2.jpg", "fanart3.jpg", "fanart4.jpg"} {
+		seedHashedImage(t, db, "art-a", "fanart", slot, writePollutionFanart(t, dirA, name, slot))
+	}
+	seedHashedImage(t, db, "art-b", "fanart", 0, writePollutionFanart(t, dirB, "fanart.jpg", 1))
+	seedHashedImage(t, db, "art-b", "fanart", 1, writePollutionFanart(t, dirB, "fanart2.jpg", 3))
+	return dirA
+}
+
+// writeAt overwrites the file at path, the way a concurrent writer would.
+func writeAt(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Errorf("writing %s: %v", path, err)
+	}
+}
+
+// fileHolds fails the test unless dir/name holds exactly the pollutionJPEG variant.
+func fileHolds(t *testing.T, dir, name string, variant int) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || !bytes.Equal(got, pollutionJPEG(t, variant)) {
+		t.Errorf("%s does not hold variant %d (err=%v)", name, variant, err)
+	}
+}
+
+// TestRemediatePHashMismatches_SwappedSlotSurvivesAndOthersAreRemoved swaps one
+// confirmed slot's file after it was quarantined and before it is staged. The
+// swapped file must survive with its new bytes, reported skipped content_changed,
+// while the unswapped slot in the same run is still removed. The approved bytes
+// stay quarantined for both.
+func TestRemediatePHashMismatches_SwappedSlotSurvivesAndOthersAreRemoved(t *testing.T) {
+	p, db := newPHashRepairPipeline(t)
+	dirA := seedTwoPollutedLibrary(t, db)
+	p.stageHook = func(point, path string) {
+		if point == "before_rename" && filepath.Base(path) == "fanart2.jpg" {
+			writeAt(t, path, pollutionJPEG(t, 9))
+		}
+	}
+	res := remediateA(t, p, PHashRemediateOpts{})
+	if res.SlotsRemoved != 1 || res.SlotsSkipped != 1 || res.Failures != 0 {
+		t.Fatalf("removed=%d skipped=%d failures=%d, want 1, 1, 0", res.SlotsRemoved, res.SlotsSkipped, res.Failures)
+	}
+	got := map[int]string{}
+	for _, o := range res.Outcomes {
+		got[o.SlotIndex] = o.Action + "/" + o.Reason
+	}
+	if got[1] != "skipped/content_changed" || got[3] != "removed/" {
+		t.Errorf("outcomes by slot = %v, want slot 1 skipped/content_changed and slot 3 removed", got)
+	}
+	// Survivors keep their order: v0, the swapped file, v2.
+	fileHolds(t, dirA, "fanart.jpg", 0)
+	fileHolds(t, dirA, "fanart2.jpg", 9)
+	fileHolds(t, dirA, "fanart3.jpg", 2)
+	if _, err := os.Stat(filepath.Join(dirA, "fanart4.jpg")); !os.IsNotExist(err) {
+		t.Errorf("slot 3 must be gone: %v", err)
+	}
+	if m, err := img.ReadRepairManifest(context.Background(), dirA, res.OpID); err != nil || m == nil || len(m.Entries) != 2 {
+		t.Errorf("both approved copies must stay quarantined: %+v, %v", m, err)
+	}
+}
+
+// TestRemediatePHashMismatches_SwappedSlotOnOccupiedPathRollsBack makes a third
+// writer take the swapped slot's path right after it was staged, so the tomb
+// cannot be put back. The artist rolls back, nothing is overwritten, and the
+// tomb is left holding the swapped bytes.
+func TestRemediatePHashMismatches_SwappedSlotOnOccupiedPathRollsBack(t *testing.T) {
+	p, db := newPHashRepairPipeline(t)
+	dirA := seedTwoPollutedLibrary(t, db)
+	p.stageHook = func(point, path string) {
+		switch {
+		case filepath.Base(path) != "fanart2.jpg":
+		case point == "before_rename":
+			writeAt(t, path, pollutionJPEG(t, 9))
+		case point == "after_rename":
+			writeAt(t, path, pollutionJPEG(t, 8))
+		}
+	}
+	res := remediateA(t, p, PHashRemediateOpts{})
+	if res.Failures != 1 || res.SlotsRemoved != 0 {
+		t.Fatalf("failures=%d removed=%d, want 1 and 0", res.Failures, res.SlotsRemoved)
+	}
+	fileHolds(t, dirA, "fanart.jpg", 0)
+	fileHolds(t, dirA, "fanart2.jpg", 8) // the occupant was not overwritten
+	fileHolds(t, dirA, "fanart2.jpg"+phashTombSuffix, 9)
+	fileHolds(t, dirA, "fanart3.jpg", 2)
+	fileHolds(t, dirA, "fanart4.jpg", 3)
+}
+
+// TestRemediatePHashMismatches_AllSlotsChangedRemovesNothing swaps the only
+// confirmed slot: nothing is removed, renumbered or deleted on the platform.
+func TestRemediatePHashMismatches_AllSlotsChangedRemovesNothing(t *testing.T) {
+	rig := newPlatformRig(t, "", "ok")
+	rig.p.stageHook = func(point, path string) {
+		if point == "before_rename" {
+			writeAt(t, path, pollutionJPEG(t, 9))
+		}
+	}
+	res := remediateA(t, rig.p, PHashRemediateOpts{})
+	if res.SlotsRemoved != 0 || res.SlotsSkipped != 1 || res.PlatformDeleted != 0 || len(res.PlatformFailures) != 0 {
+		t.Errorf("removed=%d skipped=%d platform_deleted=%d failures=%v, want 0, 1, 0, none",
+			res.SlotsRemoved, res.SlotsSkipped, res.PlatformDeleted, res.PlatformFailures)
+	}
+	if n := len(rig.peer.Requests()); n != 0 {
+		t.Errorf("the platform must not be contacted, saw %d requests", n)
+	}
+	fileHolds(t, rig.dirA, "fanart2.jpg", 9)
+	fileHolds(t, rig.dirA, "fanart3.jpg", 2)
+}
+
+// TestRemediatePHashMismatches_ChangedBeforeQuarantineIsSkipped swaps the file
+// between re-verification and the quarantine copy: QuarantineImageVerified
+// refuses, the slot is skipped content_changed, and nothing is stored or removed.
+func TestRemediatePHashMismatches_ChangedBeforeQuarantineIsSkipped(t *testing.T) {
+	p, db := newPHashRepairPipeline(t)
+	dirA := seedPollutedLibrary(t, db)
+	p.stageHook = func(point, path string) {
+		if point == "before_quarantine" {
+			writeAt(t, path, pollutionJPEG(t, 9))
+		}
+	}
+	res := remediateA(t, p, PHashRemediateOpts{})
+	if res.SlotsSkipped != 1 || res.Quarantined != 0 || res.SlotsRemoved != 0 || res.Failures != 0 {
+		t.Fatalf("skipped=%d quarantined=%d removed=%d failures=%d, want 1, 0, 0, 0",
+			res.SlotsSkipped, res.Quarantined, res.SlotsRemoved, res.Failures)
+	}
+	if len(res.Outcomes) != 1 || res.Outcomes[0].Action != "skipped" || res.Outcomes[0].Reason != "content_changed" {
+		t.Errorf("outcomes = %+v, want one skipped/content_changed", res.Outcomes)
+	}
+	fileHolds(t, dirA, "fanart2.jpg", 9)
+	if m, err := img.ReadRepairManifest(context.Background(), dirA, res.OpID); err != nil || (m != nil && len(m.Entries) != 0) {
+		t.Errorf("a refused quarantine must store nothing: %+v, %v", m, err)
+	}
+}
+
+// TestPHashRepair_UnsavedRestoreTargetIsReported breaks the manifest while the
+// platform delete runs. The picture really left the server, so the delete
+// counts, but the response must carry a distinct failure saying a restore will
+// not put it back there.
+func TestPHashRepair_UnsavedRestoreTargetIsReported(t *testing.T) {
+	rig := newPlatformRig(t, "", "ok")
+	breakManifest := func() {
+		paths, err := filepath.Glob(filepath.Join(rig.dirA, img.RepairDirName, "*", "manifest.json"))
+		if err != nil || len(paths) != 1 {
+			t.Errorf("manifest glob = %v, %v", paths, err)
+			return
+		}
+		if err := os.Remove(paths[0]); err != nil {
+			t.Error(err)
+		}
+		if err := os.Mkdir(paths[0], 0o755); err != nil { // unreadable and unwritable as a manifest
+			t.Error(err)
+		}
+	}
+	rig.front.onDelete.Store(&breakManifest)
+	rem := remediateA(t, rig.p, PHashRemediateOpts{})
+	want := PHashPlatformFailure{ArtistID: "art-a", FileName: "fanart2.jpg", ConnectionID: rig.conn.ID, Error: msgTargetsNotRecorded}
+	if rem.PlatformDeleted != 1 || len(rem.PlatformFailures) != 1 || rem.PlatformFailures[0] != want {
+		t.Errorf("platform_deleted=%d failures=%+v, want 1 and [%+v]", rem.PlatformDeleted, rem.PlatformFailures, want)
+	}
+}
+
+// TestPHashRepair_FailuresNameTheirBackdrop backs out two backdrops against a
+// server that fails every call: each phase reports one item per backdrop and
+// connection, each naming the artist and file, none deduplicated.
+func TestPHashRepair_FailuresNameTheirBackdrop(t *testing.T) {
+	wantFiles := []string{"fanart2.jpg", "fanart4.jpg"}
+	check := func(t *testing.T, got []PHashPlatformFailure, rig *platformRig) {
+		t.Helper()
+		var files []string
+		for _, f := range got {
+			if f.ArtistID != "art-a" || f.ConnectionID != rig.conn.ID || f.Error == "" {
+				t.Errorf("unattributed failure %+v", f)
+			}
+			files = append(files, f.FileName)
+		}
+		slices.Sort(files)
+		if !slices.Equal(files, wantFiles) {
+			t.Errorf("failure files = %v, want %v", files, wantFiles)
+		}
+	}
+	t.Run("remediate", func(t *testing.T) {
+		rig := newPlatformRigWith(t, "", "ok", seedTwoPollutedLibrary, 0, 1, 2, 3)
+		rig.peer.InjectFault(http.MethodDelete, publishtest.AnyIndex, 100)
+		check(t, remediateA(t, rig.p, PHashRemediateOpts{}).PlatformFailures, rig)
+	})
+	t.Run("restore", func(t *testing.T) {
+		rig := newPlatformRigWith(t, "", "ok", seedTwoPollutedLibrary, 0, 1, 2, 3)
+		rem := remediateA(t, rig.p, PHashRemediateOpts{})
+		rig.front.failPost.Store(true)
+		check(t, rig.restoreFailures(t, rem.OpID), rig)
+	})
+}
+
+// TestPHashRepair_PlatformDeleteCountsOnlyConfirmedRemovals: the count is the
+// matches the re-read no longer shows, not accepted DELETE calls, while the
+// restore target is recorded whenever a DELETE was accepted.
+func TestPHashRepair_PlatformDeleteCountsOnlyConfirmedRemovals(t *testing.T) {
+	tests := []struct {
+		name        string
+		setup       func(rig *platformRig)
+		wantDeleted int
+		wantMessage string
+	}{
+		{"server ignores the delete", func(r *platformRig) { r.peer.IgnoreDeletes(1) }, 0, publish.MsgDeleteIgnored},
+		{"partial removal then an error", func(r *platformRig) {
+			r.peer.OperatorAdd(pollutionJPEG(t, 1)) // two matches: slots 1 and 3
+			r.peer.InjectFault(http.MethodDelete, 1, 1)
+		}, 1, publish.MsgDeleteFailed},
+		{"re-read fails", func(r *platformRig) { r.front.failReadsAfterDelete.Store(true) }, 0, publish.MsgDeleteUnverified},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newPlatformRig(t, "", "ok")
+			tc.setup(rig)
+			rem := remediateA(t, rig.p, PHashRemediateOpts{})
+			if rem.PlatformDeleted != tc.wantDeleted || len(rem.PlatformFailures) != 1 || rem.PlatformFailures[0].Error != tc.wantMessage {
+				t.Errorf("platform_deleted=%d failures=%+v, want %d and one %q", rem.PlatformDeleted, rem.PlatformFailures, tc.wantDeleted, tc.wantMessage)
+			}
+			m, err := img.ReadRepairManifest(context.Background(), rig.dirA, rem.OpID)
+			if err != nil || m == nil || len(m.Entries) != 1 || len(m.Entries[0].PlatformTargets) != 1 {
+				t.Errorf("the restore target must be recorded once a delete was accepted: %+v, %v", m, err)
+			}
+		})
 	}
 }

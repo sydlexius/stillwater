@@ -89,7 +89,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -97,7 +96,6 @@ import (
 
 	"github.com/sydlexius/stillwater/internal/artist"
 	img "github.com/sydlexius/stillwater/internal/image"
-	"github.com/sydlexius/stillwater/internal/provider"
 )
 
 // newRepairOpID mints an id for one back-out operation. A UUID's canonical
@@ -170,36 +168,28 @@ func slotPreviewed(expect map[string]struct{}, sha string) bool {
 	return ok
 }
 
-// quotedTokenRe matches Token="<key>" (Jellyfin's Authorization header form).
-var quotedTokenRe = regexp.MustCompile(`(?i)token\s*=\s*"[^"]*"`)
-
-// authHeaderRe matches the key-bearing headers Emby and Jellyfin send, in case
-// a peer echoes them back in an error body.
-var authHeaderRe = regexp.MustCompile(`(?i)(x-emby-token|x-mediabrowser-token|authorization)\s*:\s*\S+`)
-
-// scrubPlatformError makes a platform error string safe to return to an API
-// client: credential-bearing URL parameters are redacted (the same scrubber the
-// provider errors use) and the length is bounded. The full text stays in the
-// server log; the client gets only this.
-func scrubPlatformError(msg string) string {
-	const maxLen = 300
-	out := provider.ScrubError(errors.New(msg))
-	out = quotedTokenRe.ReplaceAllString(out, `Token="REDACTED"`)
-	out = authHeaderRe.ReplaceAllString(out, "${1}: REDACTED")
-	if len(out) > maxLen {
-		out = out[:maxLen] + "..."
-	}
-	return out
-}
+// Fixed texts for failures the rule layer itself reports. Like the publish
+// package's Msg* constants they are never built from a raw error: a platform
+// error body can echo an API token, so the raw text goes to the server log only.
+const (
+	msgRemediatePassFailed = "the platform delete pass could not run"
+	msgRestorePassFailed   = "the platform restore pass could not run"
+	msgTargetsNotRecorded  = "the picture was removed from the server, but where it came from could not be saved, so a restore will not put it back there"
+)
 
 // PHashPlatformFailure is one media-server connection whose delete or restore
-// did not complete. Before it existed these were log-only, so a back-out that
-// failed on the platform read as a clean success.
+// did not complete, for one backdrop. There is one item per backdrop and
+// connection (a run that backs out two backdrops against one failing server
+// reports two items); items are not deduplicated. Before it existed these were
+// log-only, so a back-out that failed on the platform read as a clean success.
 type PHashPlatformFailure struct {
+	// ArtistID and FileName name the backdrop the failure belongs to.
+	ArtistID string `json:"artist_id"`
+	FileName string `json:"file_name"`
 	// ConnectionID is empty when the whole platform pass failed before any
 	// single connection was reached.
 	ConnectionID string `json:"connection_id"`
-	// Error is scrubbed of credentials and length-bounded.
+	// Error is one of a small set of fixed messages, never raw platform text.
 	Error string `json:"error"`
 }
 
@@ -214,7 +204,8 @@ type PHashSlotOutcome struct {
 	MatchedArtistID   string `json:"matched_artist_id,omitempty"`
 	MatchedArtistName string `json:"matched_artist_name,omitempty"`
 
-	// Action is "removed", "skipped", "would-remove" (dry run), or "failed"
+	// Action is "removed", "skipped" (reason content_changed when the file
+	// changed after it was verified), "would-remove" (dry run), or "failed"
 	// (staged for removal, but the renumber/commit did not confirm, so the
 	// staged tombs were rolled back and nothing was removed).
 	Action string `json:"action"`
@@ -246,7 +237,8 @@ type PHashRemediateResult struct {
 	// were rolled back; their quarantined bytes are deliberately RETAINED.
 	Failures int `json:"failures"`
 
-	// PlatformDeleted counts backdrops actually removed from media servers.
+	// PlatformDeleted counts backdrops CONFIRMED removed from media servers
+	// (re-read after the delete shows fewer matches), not accepted DELETE calls.
 	// PlatformFailures lists connections where that delete failed. The local
 	// removal stands either way (the quarantine holds the bytes), so a
 	// non-empty PlatformFailures means "removed locally, still on the server".
@@ -279,8 +271,9 @@ const (
 	restoreWrote
 
 	// restoreAlreadyPresent: a byte-identical copy was already on disk, so
-	// there was nothing to do and the quarantine entry was consumed. Benign
-	// and terminal -- no one needs to look.
+	// the local restore had nothing to do. The quarantine entry is consumed
+	// only when the platform restore also succeeded (or had no targets); a
+	// platform failure keeps it so a re-run retries the upload.
 	restoreAlreadyPresent
 
 	// restoreNeedsReview: a surviving slot RESEMBLES the quarantined picture
@@ -299,8 +292,10 @@ type PHashRestoreResult struct {
 	// different facts and any two of them collapsed together produce a lie:
 	//
 	//   Restored       -- bytes written back. The artwork is on disk.
-	//   AlreadyPresent -- a byte-identical copy was already there, so nothing
-	//                     was needed and the entry was consumed. Benign.
+	//   AlreadyPresent -- a byte-identical copy was already on disk, so the
+	//                     LOCAL restore had nothing to do. A local-disk
+	//                     outcome only: the entry is consumed only when the
+	//                     platform restore also succeeded.
 	//   NeedsReview    -- restoring was DECLINED because a survivor merely
 	//                     resembles the quarantined picture. The artwork is
 	//                     NOT on disk, the entry is still quarantined, and a
@@ -466,7 +461,9 @@ func (p *Pipeline) remediateArtistPHash(
 		return fmt.Errorf("discovering fanart for %s: %w", a.Name, err)
 	}
 
-	confirmed := make(map[int]bool)
+	// confirmed maps each slot to remove to the sha256 verified for it, so the
+	// staging step can check the bytes it is about to unlink.
+	confirmed := make(map[int]string)
 	// Outcomes for slots quarantined and staged for removal are held here,
 	// NOT stamped "removed" or appended to result.Outcomes, until the renumber
 	// commit confirms. Recording "removed" before the commit would leave a
@@ -574,6 +571,7 @@ func (p *Pipeline) remediateArtistPHash(
 		}
 		// QuarantineImage re-reads the file; pass the digest verified above so a
 		// file swapped since then is skipped, not quarantined and deleted.
+		p.runStageHook("before_quarantine", path)
 		if err := img.QuarantineImageVerified(ctx, a.Path, opID, path, entry, sha); err != nil {
 			if errors.Is(err, img.ErrQuarantineSourceChanged) {
 				outcome.Action, outcome.Reason = "skipped", "content_changed"
@@ -596,14 +594,14 @@ func (p *Pipeline) remediateArtistPHash(
 		// not confirmed until stageAndCommitPHashRemoval succeeds below.
 		pending = append(pending, outcome)
 		quarantined = append(quarantined, entry)
-		confirmed[s.SlotIndex] = true
+		confirmed[s.SlotIndex] = sha
 	}
 
 	if opts.DryRun || len(confirmed) == 0 {
 		return nil
 	}
 
-	removed, err := p.stageAndCommitPHashRemoval(ctx, a, primaryName, kodiNumbering, paths, confirmed, opID)
+	removed, skipped, err := p.stageAndCommitPHashRemoval(ctx, a, primaryName, kodiNumbering, paths, confirmed, opID)
 	if err != nil {
 		// The commit failed: the staged tombs were rolled back to their
 		// original paths, so nothing was removed. Record the pending slots as
@@ -616,11 +614,16 @@ func (p *Pipeline) remediateArtistPHash(
 		}
 		return err
 	}
-	// Confirmed: stamp the pending outcomes "removed" and bump the counter.
+	// Confirmed: stamp the pending outcomes "removed" and bump the counter. A
+	// slot whose file changed between verification and staging was put back and
+	// is reported skipped. pending and quarantined stay in step: only the
+	// removed slots go on to the platform delete. The quarantined copy of the
+	// approved bytes is kept either way (quarantined bytes are never cleaned up,
+	// see stageAndCommitPHashRemoval).
 	result.SlotsRemoved += len(removed)
-	for i := range pending {
-		pending[i].Action = "removed"
-		result.Outcomes = append(result.Outcomes, pending[i])
+	removedEntries := stampStagedOutcomes(pending, quarantined, skipped, result)
+	if len(removed) == 0 {
+		return nil // nothing left the disk: no platform delete, no resync
 	}
 
 	// Now that the removal is COMMITTED on disk, back the same picture out of
@@ -628,7 +631,7 @@ func (p *Pipeline) remediateArtistPHash(
 	// removal: the platform match is perceptual (fuzzy) and must never authorize
 	// a delete on its own -- the local, byte-exact removal is what licenses
 	// removing the mirrored copy.
-	p.deleteRemovedSlotsOnPlatforms(ctx, a, opID, tolerance, quarantined, result)
+	p.deleteRemovedSlotsOnPlatforms(ctx, a, opID, tolerance, removedEntries, result)
 
 	// Resolve across every configured convention, not the single primary this
 	// operation renumbered under: the resync feeds a count the operator sees,
@@ -682,14 +685,17 @@ func (p *Pipeline) deleteRemovedSlotsOnPlatforms(ctx context.Context, a *artist.
 	}
 	for i := range quarantined {
 		e := &quarantined[i]
+		fail := func(connectionID, msg string) {
+			result.PlatformFailures = append(result.PlatformFailures,
+				PHashPlatformFailure{ArtistID: a.ID, FileName: e.FileName, ConnectionID: connectionID, Error: msg})
+		}
 		delRes, delErr := p.publisher.DeletePollutedBackdropOnPlatforms(ctx, a.ID, e.PHash, tolerance)
 		if delErr != nil {
 			p.logger.Error("phash back-out: platform delete failed after local removal committed",
 				slog.String("op_id", opID), slog.String("artist_id", a.ID),
 				slog.String("artist", a.Name), slog.String("file", e.FileName),
 				slog.String("error", delErr.Error()))
-			result.PlatformFailures = append(result.PlatformFailures,
-				PHashPlatformFailure{Error: scrubPlatformError(delErr.Error())})
+			fail("", msgRemediatePassFailed)
 			continue
 		}
 		result.PlatformDeleted += delRes.Deleted
@@ -697,18 +703,22 @@ func (p *Pipeline) deleteRemovedSlotsOnPlatforms(ctx context.Context, a *artist.
 			p.logger.Warn("phash back-out: platform delete reported a per-connection failure",
 				slog.String("op_id", opID), slog.String("artist_id", a.ID),
 				slog.String("connection_id", f.ConnectionID), slog.String("error", f.Err))
-			result.PlatformFailures = append(result.PlatformFailures,
-				PHashPlatformFailure{ConnectionID: f.ConnectionID, Error: scrubPlatformError(f.Err)})
+			fail(f.ConnectionID, f.Message)
 		}
 		if len(delRes.Targets) > 0 {
 			if err := img.SetRepairEntryPlatformTargets(ctx, a.Path, opID, *e, delRes.Targets); err != nil {
 				// The picture is already off the platform, but we could not
 				// record where from. A restore will still put the bytes back on
 				// disk; it just will not re-upload to the platform. Non-fatal,
-				// and the safe direction to miss in -- warn.
-				p.logger.Warn("phash back-out: recording platform delete targets on the quarantine entry failed",
-					slog.String("op_id", opID), slog.String("artist_id", a.ID),
-					slog.String("file", e.FileName), slog.String("error", err.Error()))
+				// but reported (one item per affected connection, distinct from
+				// a failed delete) so it is not a silent bookkeeping loss.
+				for _, t := range delRes.Targets {
+					p.logger.Warn("phash back-out: recording platform delete targets on the quarantine entry failed",
+						slog.String("op_id", opID), slog.String("artist_id", a.ID),
+						slog.String("connection_id", t.ConnectionID),
+						slog.String("file", e.FileName), slog.String("error", err.Error()))
+					fail(t.ConnectionID, msgTargetsNotRecorded)
+				}
 			}
 		}
 	}
@@ -810,9 +820,21 @@ func (p *Pipeline) reverifyMatchedCounterpart(ctx context.Context, primaryName, 
 	return true, ""
 }
 
-// stageAndCommitPHashRemoval stages each confirmed slot to a tomb, commits by
-// renumbering the survivors, then unlinks the tombs. On any failure before the
-// commit, staged tombs are restored to their original paths.
+// stageAndCommitPHashRemoval stages each confirmed slot to a tomb, checks the
+// tomb's bytes, commits by renumbering the survivors, then unlinks the tombs.
+// On any failure before the commit, staged tombs are restored to their
+// original paths.
+//
+// confirmed maps a slot index to the sha256 verified for it. The quarantine
+// copy was checked against that digest, but the path could have been swapped
+// since, and unlinking it would destroy a file nobody approved. So after the
+// rename the TOMB's bytes are hashed (the tomb cannot be touched by a writer
+// that knows only the original name, so this read is race-free): on a mismatch
+// or read failure the tomb is put back (refusing to overwrite an occupied
+// path), the path stays a survivor in its original position, and the slot is
+// returned in skipped. The other slots proceed. If the tomb cannot be put
+// back, the whole artist rolls back through the existing error path and the
+// tomb is left in place. If every slot is skipped, nothing is renumbered.
 //
 // Mirrors ImageDuplicateFixer.deleteDuplicateFanartWithRollback, including its
 // refusal to restore onto an occupied path: RenumberFanart's own best-effort
@@ -821,69 +843,94 @@ func (p *Pipeline) reverifyMatchedCounterpart(ctx context.Context, primaryName, 
 // artwork while "rolling back". The tomb is left in place instead -- recoverable
 // and inert, since discovery ignores its suffix -- and the error says so.
 //
-// Quarantined bytes are deliberately NOT cleaned up on the failure path. If a
-// tomb restore was refused, the quarantine is the ONLY remaining copy of that
-// artwork, and tidying it away to keep the manifest neat would destroy the very
-// thing the quarantine exists to preserve. A manifest entry for an image that
-// is still on disk is harmless: RestorePHashQuarantine is content-addressed, so
-// it recognizes the picture as already present and consumes the entry without
-// writing anything.
+// Quarantined bytes are deliberately NOT cleaned up on the failure path, nor
+// for a skipped (swapped) slot. If a tomb restore was refused, the quarantine
+// is the ONLY remaining copy of that artwork, and tidying it away to keep the
+// manifest neat would destroy the very thing the quarantine exists to
+// preserve. A manifest entry for an image that is still on disk is harmless:
+// RestorePHashQuarantine is content-addressed, so it recognizes the picture as
+// already present and consumes the entry without writing anything.
 func (p *Pipeline) stageAndCommitPHashRemoval(
 	ctx context.Context,
 	a *artist.Artist,
 	primaryName string,
 	kodiNumbering bool,
 	paths []string,
-	confirmed map[int]bool,
+	confirmed map[int]string,
 	opID string,
-) ([]string, error) {
+) (removedNames []string, skipped map[int]bool, err error) {
 	type stagedSlot struct{ origPath, tombPath string }
 	var staged []stagedSlot
-	var removedNames []string
+	skipped = make(map[int]bool)
 	survivors := make([]string, 0, len(paths))
 
+	// restoreTomb renames a tomb back to its original path, refusing to
+	// overwrite anything already there.
+	restoreTomb := func(origPath, tombPath string) error {
+		if _, statErr := os.Lstat(origPath); statErr == nil {
+			p.logger.Error("refusing to restore a staged backdrop onto an occupied path",
+				slog.String("op_id", opID), slog.String("artist", a.Name),
+				slog.String("path", origPath), slog.String("tomb", filepath.Base(tombPath)))
+			return fmt.Errorf("restore %s: refused -- path is occupied (tomb left at %s)",
+				filepath.Base(origPath), filepath.Base(tombPath))
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("restore %s: checking occupancy: %w", filepath.Base(origPath), statErr)
+		}
+		if rbErr := os.Rename(tombPath, origPath); rbErr != nil {
+			return fmt.Errorf("restore %s: %w", filepath.Base(origPath), rbErr)
+		}
+		return nil
+	}
 	restoreStaged := func() []string {
 		var rollbackErrs []string
 		for _, s := range staged {
-			if _, statErr := os.Lstat(s.origPath); statErr == nil {
-				p.logger.Error("refusing to restore a staged backdrop onto an occupied path",
-					slog.String("op_id", opID), slog.String("artist", a.Name),
-					slog.String("path", s.origPath), slog.String("tomb", filepath.Base(s.tombPath)))
-				rollbackErrs = append(rollbackErrs, fmt.Sprintf(
-					"restore %s: refused -- path is occupied (tomb left at %s)",
-					filepath.Base(s.origPath), filepath.Base(s.tombPath)))
-				continue
-			} else if !os.IsNotExist(statErr) {
-				rollbackErrs = append(rollbackErrs, fmt.Sprintf("restore %s: checking occupancy: %v", filepath.Base(s.origPath), statErr))
-				continue
-			}
-			if rbErr := os.Rename(s.tombPath, s.origPath); rbErr != nil {
-				rollbackErrs = append(rollbackErrs, fmt.Sprintf("restore %s: %v", filepath.Base(s.origPath), rbErr))
+			if rbErr := restoreTomb(s.origPath, s.tombPath); rbErr != nil {
+				rollbackErrs = append(rollbackErrs, rbErr.Error())
 			}
 		}
 		return rollbackErrs
 	}
 
 	for i, path := range paths {
-		if !confirmed[i] {
+		want, isConfirmed := confirmed[i]
+		if !isConfirmed {
 			survivors = append(survivors, path)
 			continue
 		}
 		tombPath := path + phashTombSuffix
 		if rmErr := quarantineStrandedTomb(tombPath, phashTombSuffix, p.now, p.logger); rmErr != nil {
-			return nil, wrapWithRollbackErrs(restoreStaged(),
+			return nil, nil, wrapWithRollbackErrs(restoreStaged(),
 				fmt.Errorf("clearing stale tomb %s for %s: %w", filepath.Base(tombPath), a.Name, rmErr))
 		}
+		p.runStageHook("before_rename", path)
 		if stageErr := os.Rename(path, tombPath); stageErr != nil {
-			return nil, wrapWithRollbackErrs(restoreStaged(),
+			return nil, nil, wrapWithRollbackErrs(restoreStaged(),
 				fmt.Errorf("staging backdrop %s for removal for %s: %w", filepath.Base(path), a.Name, stageErr))
+		}
+		p.runStageHook("after_rename", path)
+		// Hash what was actually renamed. A mismatch means the file was swapped
+		// after verification: it is not what the operator approved, so it stays.
+		if got, hErr := tombSHA256(ctx, tombPath); hErr != nil || got != want {
+			p.logger.Warn("phash back-out: staged backdrop is not the verified content; putting it back",
+				slog.String("op_id", opID), slog.String("artist", a.Name),
+				slog.String("file", filepath.Base(path)), slog.Any("read_error", hErr))
+			if rbErr := restoreTomb(path, tombPath); rbErr != nil {
+				return nil, nil, wrapWithRollbackErrs(append(restoreStaged(), rbErr.Error()),
+					fmt.Errorf("backdrop %s changed after it was verified and could not be put back for %s", filepath.Base(path), a.Name))
+			}
+			survivors = append(survivors, path) // original order: paths is walked in order
+			skipped[i] = true
+			continue
 		}
 		staged = append(staged, stagedSlot{origPath: path, tombPath: tombPath})
 		removedNames = append(removedNames, filepath.Base(path))
 	}
+	if len(staged) == 0 {
+		return nil, skipped, nil // every slot changed: nothing to renumber or remove
+	}
 
 	if err := img.RenumberFanart(ctx, p.engine.imageHashRecorder, a.ID, a.Path, primaryName, survivors, kodiNumbering); err != nil {
-		return nil, wrapWithRollbackErrs(restoreStaged(),
+		return nil, nil, wrapWithRollbackErrs(restoreStaged(),
 			fmt.Errorf("renumbering fanart after removing %d slot(s) (%s) for %s: %w",
 				len(removedNames), strings.Join(removedNames, ", "), a.Name, err))
 	}
@@ -899,7 +946,42 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 		slog.String("op_id", opID), slog.String("artist_id", a.ID),
 		slog.String("artist", a.Name), slog.Int("slots_removed", len(removedNames)),
 		slog.String("files", strings.Join(removedNames, ", ")))
-	return removedNames, nil
+	return removedNames, skipped, nil
+}
+
+// stampStagedOutcomes records each pending outcome as removed, or as skipped
+// (content_changed) when its slot was put back, and returns the quarantine
+// entries of the removed slots, keeping pending and quarantined in step.
+func stampStagedOutcomes(pending []PHashSlotOutcome, quarantined []img.RepairEntry, skipped map[int]bool, result *PHashRemediateResult) []img.RepairEntry {
+	var removedEntries []img.RepairEntry
+	for i := range pending {
+		if skipped[pending[i].SlotIndex] {
+			pending[i].Action, pending[i].Reason = "skipped", "content_changed"
+			result.SlotsSkipped++
+		} else {
+			pending[i].Action = "removed"
+			removedEntries = append(removedEntries, quarantined[i])
+		}
+		result.Outcomes = append(result.Outcomes, pending[i])
+	}
+	return removedEntries
+}
+
+// runStageHook calls the stageHook test seam when set.
+func (p *Pipeline) runStageHook(point, path string) {
+	if p.stageHook != nil {
+		p.stageHook(point, path)
+	}
+}
+
+// tombSHA256 returns the lowercase hex sha256 of the file at path.
+func tombSHA256(ctx context.Context, path string) (string, error) {
+	data, err := img.ReadImageFileBounded(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // RestorePHashQuarantine puts a repair operation's quarantined backdrops back.
@@ -1198,7 +1280,7 @@ func (p *Pipeline) restorePHashToPlatforms(ctx context.Context, a *artist.Artist
 			slog.String("artist", a.Name), slog.String("file", entry.FileName),
 			slog.String("error", err.Error()))
 		result.PlatformFailures = append(result.PlatformFailures,
-			PHashPlatformFailure{Error: scrubPlatformError(err.Error())})
+			PHashPlatformFailure{ArtistID: a.ID, FileName: entry.FileName, Error: msgRestorePassFailed})
 		return false
 	}
 	result.PlatformRestored += res.Appended
@@ -1208,7 +1290,7 @@ func (p *Pipeline) restorePHashToPlatforms(ctx context.Context, a *artist.Artist
 			slog.String("op_id", opID), slog.String("artist_id", a.ID),
 			slog.String("connection_id", f.ConnectionID), slog.String("error", f.Err))
 		result.PlatformFailures = append(result.PlatformFailures,
-			PHashPlatformFailure{ConnectionID: f.ConnectionID, Error: scrubPlatformError(f.Err)})
+			PHashPlatformFailure{ArtistID: a.ID, FileName: entry.FileName, ConnectionID: f.ConnectionID, Error: f.Message})
 	}
 	if res.Appended > 0 || res.AlreadyPresent > 0 {
 		p.logger.Info("phash restore: platform restore finished",

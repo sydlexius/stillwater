@@ -286,7 +286,10 @@ func TestPeer_UnmatchedRequestsAreLogged(t *testing.T) {
 	p := NewPeer(connection.TypeEmby, [][]byte{img(1)})
 	srv := httptest.NewServer(p)
 	defer srv.Close()
-	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/Items/item1/Images/Backdrop", nil)
+	req, err := http.NewRequest(http.MethodDelete, srv.URL+"/Items/item1/Images/Backdrop", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -335,6 +338,25 @@ func TestPeer_UnindexedPostAppends(t *testing.T) {
 			wantState(t, p, img(1), img(2), img(9))
 		})
 	}
+}
+
+// TestPeer_IgnoreDeletes: an ignored DELETE answers 2xx but changes nothing and
+// is not counted as a delete; the next one works.
+func TestPeer_IgnoreDeletes(t *testing.T) {
+	p := NewPeer(connection.TypeEmby, [][]byte{img(1), img(2)})
+	h := newHandle(t, connection.TypeEmby, p)
+	p.IgnoreDeletes(1)
+	if err := h.Delete(0); err != nil {
+		t.Fatalf("ignored DELETE must still answer 2xx: %v", err)
+	}
+	wantState(t, p, img(1), img(2))
+	if p.DeleteCount() != 0 {
+		t.Errorf("ignored DELETE counted as %d deletes, want 0", p.DeleteCount())
+	}
+	if err := h.Delete(0); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, p, img(2))
 }
 
 // TestPeer_EdgeSemantics: operator deletes are not counted as deletes, an
