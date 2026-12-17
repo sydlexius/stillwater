@@ -124,7 +124,7 @@ To delete many at once:
 
 ### Assign a platform backdrop (API)
 
-Over the API, `POST /api/v1/artists/{id}/images/fanart/{slot}/assign` copies a backdrop from a connected Emby or Jellyfin server into a local fanart slot. The request body needs `connection_id`, `platform_index`, and `sha256`. The `sha256` is the hash of the image the caller saw, and it is required. Get it from `GET /api/v1/artists/{id}/platform-backdrops`, which returns a `sha256` for each backdrop.
+Over the API, `POST /api/v1/artists/{id}/images/fanart/{slot}/assign` copies a backdrop from a connected Emby or Jellyfin server into a local fanart slot. The request body needs `connection_id`, `platform_index`, and `sha256`. The `sha256` is the hash of the image the caller was shown, and it is required. Get it from `GET /api/v1/artists/{id}/platform-backdrops`, which returns a `sha256` for each backdrop. Each backdrop's `thumbnail_url` ends in `?sha256=<that hash>`, so the image you display is the one that was hashed; if the server's list has changed, it answers `409` instead. Use the URL as given: without the parameter a thumbnail is never cached.
 
 The hash guards against a shifted index. Backdrops on the server are addressed by position, so adding or removing one there changes which picture sits at a given index. On assign, Stillwater downloads the image at `platform_index` again and compares it to `sha256`:
 

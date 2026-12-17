@@ -166,7 +166,7 @@ templ PlatformBackdropsPanel(artistID string, connections []PlatformBackdropConn
 							<div class="relative rounded border border-gray-200 dark:border-gray-700 overflow-hidden group">
 								<div class="aspect-video bg-gray-100 dark:bg-gray-900 flex items-center justify-center overflow-hidden">
 									<img
-										src={ bd.ThumbnailURL }
+										src={ basePath() + bd.ThumbnailURL }
 										alt={ tf(ctx, "image.backdrop_index", strconv.Itoa(bd.Index)) }
 										class="max-w-full max-h-full object-cover"
 										loading="lazy"
@@ -215,7 +215,7 @@ type PlatformBackdropConnectionData struct {
 // PlatformBackdropItemData holds a single platform backdrop item for templates.
 type PlatformBackdropItemData struct {
 	Index        int
-	ThumbnailURL string
+	ThumbnailURL string // path only, with ?sha256= when hashed; the tile prefixes the base path
 	NextSlot     int    // The next available local fanart slot index
 	SHA256       string // sha256 of the full-size image shown; empty shows a note instead of Assign
 }

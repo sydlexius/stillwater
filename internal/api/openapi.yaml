@@ -2127,7 +2127,11 @@ components:
           description: 0-based index of the backdrop on the platform
         thumbnail_url:
           type: string
-          description: Proxy URL to fetch the backdrop thumbnail through Stillwater
+          description: >
+            Proxy URL for the backdrop thumbnail. When sha256 is present the
+            URL ends in ?sha256=<that digest>, so only the hashed image is
+            served (409 if the platform's list has changed). Without a digest
+            the URL is plain and its response is not cacheable.
         sha256:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -16998,16 +17002,39 @@ paths:
           required: true
           schema:
             type: integer
+        - name: sha256
+          in: query
+          description: >
+            Lowercase hex sha256 the image at this index must have (the
+            listing puts it in every thumbnail_url). Served only on a match,
+            otherwise 409. Omitted: served as is, but not cacheable.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
       responses:
         "200":
-          description: Proxied backdrop image
+          description: Proxied image; `private, max-age=3600` when verified by sha256, else `no-store`.
           content:
             image/*:
               schema:
                 type: string
                 format: binary
+        "400":
+          description: >
+            Invalid index, or sha256 not 64 lowercase hex (empty too). Errors are `no-store`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           description: No platform mapping or connection not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: >
+            The image now at this index does not match sha256; list again. No image bytes are sent.
           content:
             application/json:
               schema:

@@ -807,9 +807,9 @@ func PlatformBackdropsPanel(artistID string, connections []PlatformBackdropConne
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var52 string
-					templ_7745c5c3_Var52, templ_7745c5c3_Err = templruntime.NewAttributeExpression(bd.ThumbnailURL).ResolveURL(ctx)
+					templ_7745c5c3_Var52, templ_7745c5c3_Err = templruntime.NewAttributeExpression(basePath() + bd.ThumbnailURL).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `web/templates/backdrop_management.templ`, Line: 169, Col: 31}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `web/templates/backdrop_management.templ`, Line: 169, Col: 44}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var52)
 					if templ_7745c5c3_Err != nil {
@@ -968,7 +968,7 @@ type PlatformBackdropConnectionData struct {
 // PlatformBackdropItemData holds a single platform backdrop item for templates.
 type PlatformBackdropItemData struct {
 	Index        int
-	ThumbnailURL string
+	ThumbnailURL string // path only, with ?sha256= when hashed; the tile prefixes the base path
 	NextSlot     int    // The next available local fanart slot index
 	SHA256       string // sha256 of the full-size image shown; empty shows a note instead of Assign
 }

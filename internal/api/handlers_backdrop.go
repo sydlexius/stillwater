@@ -48,7 +48,9 @@ func (r *Router) newBackdropClient(conn *connection.Connection) (backdropClient,
 
 // platformBackdropItem represents a single backdrop available on a platform.
 type platformBackdropItem struct {
-	Index        int    `json:"index"`
+	Index int `json:"index"`
+	// ThumbnailURL ends in ?sha256=<SHA256> when SHA256 is set, so the proxy
+	// serves only the image that was hashed.
 	ThumbnailURL string `json:"thumbnail_url"`
 	// SHA256 is the lowercase hex sha256 of the full-size image at this index
 	// when the listing was built. The assign action echoes it back so a shifted
@@ -214,6 +216,9 @@ func (r *Router) hashPlatformBackdrops(ctx context.Context, client backdropClien
 			}
 			items[i].SHA256 = digest
 			items[i].SHA256Unavailable = digest == ""
+			if digest != "" {
+				items[i].ThumbnailURL += "?sha256=" + digest
+			}
 		})
 	}
 	wg.Wait()
@@ -222,7 +227,8 @@ func (r *Router) hashPlatformBackdrops(ctx context.Context, client backdropClien
 // hashPlatformBackdrop returns the lowercase hex sha256 of the full-size image
 // at index, or "" when it cannot be fetched. No platform backdrop hash is
 // stored, so each image is downloaded at listing time. The thumbnail proxy is a
-// separate request that downloads it again; nothing is shared or cached.
+// separate request that downloads it again; nothing is shared or cached. The
+// thumbnail URL carries this digest and the proxy checks that download against it.
 func (r *Router) hashPlatformBackdrop(ctx context.Context, client backdropClient, connID, platformArtistID string, index int) string {
 	data, _, err := client.GetArtistBackdrop(ctx, platformArtistID, index)
 	if err != nil {
@@ -239,7 +245,13 @@ func (r *Router) hashPlatformBackdrop(ctx context.Context, client backdropClient
 // handlePlatformBackdropThumbnail proxies a platform backdrop image through
 // Stillwater so browser requests do not need platform API keys.
 // GET /api/v1/artists/{id}/platform-backdrops/{connectionId}/{index}/thumbnail
+//
+// The optional sha256 query parameter (the listing sets it) makes the bytes
+// conditional: served only on a match, else 409. Only such a verified response
+// is cacheable; an index alone does not identify an image, so everything else,
+// errors included, is no-store (#3701).
 func (r *Router) handlePlatformBackdropThumbnail(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	artistID, ok := RequirePathParam(w, req, "id")
 	if !ok {
 		return
@@ -253,6 +265,15 @@ func (r *Router) handlePlatformBackdropThumbnail(w http.ResponseWriter, req *htt
 	if err != nil || index < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid backdrop index"})
 		return
+	}
+	// Has, not non-empty: ?sha256= is malformed, never the unverified path.
+	wantDigest, verify := "", req.URL.Query().Has("sha256")
+	if verify {
+		wantDigest = req.URL.Query().Get("sha256")
+		if !sha256HexRe.MatchString(wantDigest) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sha256 must be 64 lowercase hex characters"})
+			return
+		}
 	}
 
 	// Look up the platform artist ID for this connection.
@@ -297,8 +318,15 @@ func (r *Router) handlePlatformBackdropThumbnail(w http.ResponseWriter, req *htt
 		return
 	}
 
+	if verify {
+		if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != wantDigest {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "backdrop changed since the list was loaded; reload the list"})
+			return
+		}
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+	}
+
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
