@@ -21,6 +21,7 @@ import (
 	"github.com/sydlexius/stillwater/internal/library"
 	"github.com/sydlexius/stillwater/internal/nfo"
 	"github.com/sydlexius/stillwater/internal/provider"
+	"github.com/sydlexius/stillwater/internal/pushledger"
 	"github.com/sydlexius/stillwater/internal/rule"
 )
 
@@ -69,6 +70,13 @@ type Service struct {
 	// construction only (never mid-scan), like eventBus/libraryLister, so it
 	// needs no synchronization. See SetPostScanHook.
 	postScanHook PostScanHook
+
+	// removalLedger lets the scan clear fanart removal records whose bytes are
+	// local again (#3175 S2c); nil disables the pass. removalArtistIDs is the
+	// set of artists with records, loaded ONCE per scan and touched only by the
+	// scan goroutine.
+	removalLedger    removalLedger
+	removalArtistIDs map[string]bool
 
 	// mtimeFastPath toggles the per-directory mtime check that skips the
 	// inner ReadDir + image probe loop when an artist directory has not
@@ -127,6 +135,26 @@ type PostScanHook func(ctx context.Context)
 // on its own errors: a scan is never failed by it.
 func (s *Service) SetPostScanHook(h PostScanHook) {
 	s.postScanHook = h
+}
+
+// removalLedger is the slice of the push ledger the scan's removal-record pass
+// needs (#3175 S2c).
+type removalLedger interface {
+	RemovalArtistIDs(ctx context.Context) ([]string, error)
+	Removals(ctx context.Context, artistID string) ([]pushledger.Removal, error)
+	ClearRemoval(ctx context.Context, artistID, contentHash string) error
+}
+
+// SetRemovalLedger wires the removal ledger; nil (the default) disables the
+// pass. Wire before the first Run (the same contract as SetPostScanHook).
+func (s *Service) SetRemovalLedger(l removalLedger) {
+	s.removalLedger = l
+}
+
+// RemovalLedgerWired reports whether the removal-record clear pass is wired
+// (boot-wiring tests).
+func (s *Service) RemovalLedgerWired() bool {
+	return s.removalLedger != nil
 }
 
 // NewService creates a scanner service. The mtime fast-path is enabled by
@@ -402,6 +430,24 @@ func (s *Service) runScan(ctx context.Context, result *ScanResult) {
 	// catalog.
 	discoveredByLibrary := make(map[string]map[string]bool, len(targets))
 
+	// Load the removal-record artist set ONCE per scan (#3175 S2c): only
+	// artists in it cost a listing and compare. A load failure disables the
+	// pass for this scan (records survive), the safe direction.
+	s.removalArtistIDs = nil
+	if s.removalLedger != nil {
+		ids, idErr := s.removalLedger.RemovalArtistIDs(ctx)
+		if idErr != nil {
+			s.logger.Warn("loading artists with fanart removal records; the removal clear pass is disabled for this scan",
+				"error", idErr)
+		} else {
+			set := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				set[id] = true
+			}
+			s.removalArtistIDs = set
+		}
+	}
+
 	for _, target := range targets {
 		s.logger.Info("scanning library", "path", target.path, "library_id", target.libraryID)
 
@@ -566,7 +612,55 @@ func (s *Service) processDirectory(ctx context.Context, dirPath, name, libraryID
 	if existing == nil {
 		return s.processNewArtist(ctx, dirPath, name, libraryID, excluded, detected, preloadedKeys, result)
 	}
-	return s.processExistingArtist(ctx, dirPath, libraryID, existing, excluded, detected, result)
+	if err := s.processExistingArtist(ctx, dirPath, libraryID, existing, excluded, detected, result); err != nil {
+		return err
+	}
+	s.clearReturnedRemovals(ctx, existing.ID, dirPath)
+	return nil
+}
+
+// clearReturnedRemovals clears every removal record whose bytes are local
+// again in the artist's directory (#3175 S2c); a no-op for artists without
+// records or when the ledger is not wired. A record is cleared only when its
+// bytes were OBSERVED local (size-first compare, img.HeldLocally).
+func (s *Service) clearReturnedRemovals(ctx context.Context, artistID, dir string) {
+	if s.removalLedger == nil || s.removalArtistIDs == nil || !s.removalArtistIDs[artistID] {
+		return
+	}
+	removals, err := s.removalLedger.Removals(ctx, artistID)
+	if err != nil {
+		s.logger.Warn("reading fanart removal records during scan; leaving them in place",
+			"artist_id", artistID, "error", err)
+		return
+	}
+	candidates := make([]img.HashSize, len(removals))
+	for i, rem := range removals {
+		candidates[i] = img.HashSize{Size: rem.Size, Hash: rem.ContentHash}
+	}
+	// Lenient: an unreadable file is skipped and logged, never blocking the
+	// bytes that WERE seen (#3175 S2c fix N1).
+	held, skipped, holdsErr := img.HeldLocally(ctx, dir, candidates, true)
+	if holdsErr != nil {
+		s.logger.Warn("could not check whether removed fanart bytes are local again; the records stay",
+			"artist_id", artistID, "error", holdsErr)
+		return
+	}
+	if len(skipped) > 0 {
+		s.logger.Warn("skipped unreadable images while checking removal records",
+			"artist_id", artistID, "files", skipped)
+	}
+	for i, rem := range removals {
+		if !held[i] {
+			continue
+		}
+		if clearErr := s.removalLedger.ClearRemoval(ctx, artistID, rem.ContentHash); clearErr != nil {
+			s.logger.Warn("clearing a fanart removal record whose bytes are local again failed",
+				"artist_id", artistID, "error", clearErr)
+			continue
+		}
+		s.logger.Info("cleared a fanart removal record: the bytes are local again",
+			"artist_id", artistID)
+	}
 }
 
 // processNewArtist creates a new artist record for a directory not yet in the

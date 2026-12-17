@@ -1086,6 +1086,10 @@ func (a *Application) wireRuleEngine(ctx context.Context, logger *slog.Logger) e
 	// Late-wire the collision fixer's remediator now that the pipeline exists.
 	collisionFixer.SetRemediator(a.pipeline)
 
+	// The library scan clears every removal record whose bytes are local
+	// again (size-first compare, artists without records cost nothing).
+	a.scannerService.SetRemovalLedger(pushledger.New(db))
+
 	// #2540 notify seam: one collision.Notifier shared by the write-time
 	// (populate, via the Router) and outbound (publisher) chokepoints. It emits
 	// the ephemeral SSE toast and upserts the durable, operator-fixable Action
