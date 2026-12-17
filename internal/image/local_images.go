@@ -32,16 +32,8 @@ func ListLocalImages(ctx context.Context, dir string, lenient bool) (files []Loc
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading artist directory %s: %w", dir, err)
 	}
-	var paths []string
-	for _, entry := range entries {
-		switch strings.ToLower(filepath.Ext(entry.Name())) {
-		case ".jpg", ".jpeg", ".png":
-			if !entry.IsDir() {
-				paths = append(paths, filepath.Join(dir, entry.Name()))
-			}
-		}
-	}
-	subdir, err := ListArtworkSubdirFiles(ctx, dir, "extrafanart")
+	paths := imagePaths(dir, entries)
+	subdir, err := listExtraFanartImages(ctx, dir)
 	if err != nil {
 		if !lenient {
 			return nil, nil, err
@@ -62,6 +54,38 @@ func ListLocalImages(ctx context.Context, dir string, lenient bool) (files []Loc
 		}
 	}
 	return files, skipped, nil
+}
+
+// listExtraFanartImages lists the image files of dir's extrafanart subfolder,
+// HIDDEN ones included (a dotfile there still holds bytes that came back, so
+// it must count as a survivor). ListArtworkSubdirFiles skips dotfiles
+// for its other callers, so this local listing keeps that helper unchanged.
+// An absent folder is an empty result; any other read error is returned.
+func listExtraFanartImages(ctx context.Context, dir string) ([]string, error) {
+	sub := filepath.Join(dir, "extrafanart")
+	entries, err := readDirCtx(ctx, sub)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading artwork subdirectory %s: %w", sub, err)
+	}
+	return imagePaths(sub, entries), nil
+}
+
+// imagePaths returns the non-directory .jpg/.jpeg/.png entries (any case,
+// hidden files included) as paths under dir.
+func imagePaths(dir string, entries []os.DirEntry) []string {
+	var paths []string
+	for _, entry := range entries {
+		switch strings.ToLower(filepath.Ext(entry.Name())) {
+		case ".jpg", ".jpeg", ".png":
+			if !entry.IsDir() {
+				paths = append(paths, filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	return paths
 }
 
 // removalReadFile reads a file's bytes for a removal decision (the recorder's
