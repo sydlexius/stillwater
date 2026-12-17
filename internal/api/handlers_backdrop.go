@@ -3,12 +3,15 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 	"github.com/sydlexius/stillwater/internal/connection/emby"
 	"github.com/sydlexius/stillwater/internal/connection/jellyfin"
 	"github.com/sydlexius/stillwater/internal/filesystem"
+	"github.com/sydlexius/stillwater/internal/i18n"
 	img "github.com/sydlexius/stillwater/internal/image"
 	templates "github.com/sydlexius/stillwater/web/templates"
 )
@@ -46,7 +50,22 @@ func (r *Router) newBackdropClient(conn *connection.Connection) (backdropClient,
 type platformBackdropItem struct {
 	Index        int    `json:"index"`
 	ThumbnailURL string `json:"thumbnail_url"`
+	// SHA256 is the lowercase hex sha256 of the full-size image at this index
+	// when the listing was built. The assign action echoes it back so a shifted
+	// index is refused instead of copying a different picture (#3701). Empty
+	// when the image could not be fetched; such a tile cannot be assigned.
+	SHA256 string `json:"sha256,omitempty"`
+	// SHA256Unavailable is true when the fetch for the hash failed, so API
+	// callers can tell that apart from a server too old to send sha256.
+	SHA256Unavailable bool `json:"sha256_unavailable,omitempty"`
 }
+
+// backdropHashConcurrency bounds the full-size downloads in flight per
+// connection while the listing hashes them.
+const backdropHashConcurrency = 4
+
+// sha256HexRe matches a lowercase hex sha256 digest.
+var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // platformBackdropConnection represents a connection and its available backdrops.
 type platformBackdropConnection struct {
@@ -124,6 +143,7 @@ func (r *Router) handlePlatformBackdrops(w http.ResponseWriter, req *http.Reques
 				ThumbnailURL: fmt.Sprintf("/api/v1/artists/%s/platform-backdrops/%s/%d/thumbnail", a.ID, conn.ID, i),
 			}
 		}
+		r.hashPlatformBackdrops(req.Context(), client, conn.ID, pid.PlatformArtistID, backdrops)
 
 		connections = append(connections, platformBackdropConnection{
 			ConnectionID:   conn.ID,
@@ -162,6 +182,7 @@ func (r *Router) handlePlatformBackdrops(w http.ResponseWriter, req *http.Reques
 					Index:        bd.Index,
 					ThumbnailURL: bd.ThumbnailURL,
 					NextSlot:     nextSlot,
+					SHA256:       bd.SHA256,
 				})
 			}
 			templConns = append(templConns, tc)
@@ -171,6 +192,48 @@ func (r *Router) handlePlatformBackdrops(w http.ResponseWriter, req *http.Reques
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"connections": connections})
+}
+
+// hashPlatformBackdrops sets SHA256, or SHA256Unavailable, on every item,
+// where items[i] is backdrop index i. Each goroutine writes only its own
+// element, so no lock is needed and the order stays stable.
+func (r *Router) hashPlatformBackdrops(ctx context.Context, client backdropClient, connID, platformArtistID string, items []platformBackdropItem) {
+	// A buffered channel as a semaphore: the send blocks while the limit is
+	// reached, and each goroutine frees its place when done.
+	sem := make(chan struct{}, backdropHashConcurrency)
+	var wg sync.WaitGroup
+	for i := range items {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			// Once the request is canceled, start no further downloads (ones
+			// in flight are aborted through ctx).
+			digest := ""
+			if ctx.Err() == nil {
+				digest = r.hashPlatformBackdrop(ctx, client, connID, platformArtistID, i)
+			}
+			items[i].SHA256 = digest
+			items[i].SHA256Unavailable = digest == ""
+		})
+	}
+	wg.Wait()
+}
+
+// hashPlatformBackdrop returns the lowercase hex sha256 of the full-size image
+// at index, or "" when it cannot be fetched. No platform backdrop hash is
+// stored, so each image is downloaded at listing time. The thumbnail proxy is a
+// separate request that downloads it again; nothing is shared or cached.
+func (r *Router) hashPlatformBackdrop(ctx context.Context, client backdropClient, connID, platformArtistID string, index int) string {
+	data, _, err := client.GetArtistBackdrop(ctx, platformArtistID, index)
+	if err != nil {
+		r.logger.Warn("hashing platform backdrop for listing",
+			slog.String("connection_id", connID),
+			slog.Int("index", index),
+			slog.String("error", err.Error()))
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // handlePlatformBackdropThumbnail proxies a platform backdrop image through
@@ -273,6 +336,8 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 	var body struct {
 		ConnectionID  string `json:"connection_id"`
 		PlatformIndex int    `json:"platform_index"`
+		// SHA256 is required: it is the sha256 of the image the operator saw.
+		SHA256 string `json:"sha256"`
 	}
 	if !DecodeJSON(w, req, &body) {
 		return
@@ -283,6 +348,13 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 	}
 	if body.PlatformIndex < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "platform_index must be non-negative"})
+		return
+	}
+
+	// Required rather than optional: a missing sha would silently restore the
+	// position-only behavior this guard exists to remove (#3701).
+	if !sha256HexRe.MatchString(body.SHA256) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sha256 must be 64 lowercase hex characters"})
 		return
 	}
 
@@ -343,6 +415,20 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 			slog.Int("platform_index", body.PlatformIndex),
 			slog.String("error", err.Error()))
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to download backdrop from platform"})
+		return
+	}
+
+	// Positive match: only proceed if the bytes now at this index are the ones
+	// the operator saw. A shifted index (image added or removed on the server
+	// since render) yields different bytes, so refuse before writing anything.
+	if sum := sha256.Sum256(data); hex.EncodeToString(sum[:]) != body.SHA256 {
+		r.logger.Warn("platform backdrop changed since render; assign refused",
+			slog.String("artist_id", artistID),
+			slog.String("connection_id", body.ConnectionID),
+			slog.Int("platform_index", body.PlatformIndex))
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error": i18n.TFromCtx(req.Context()).T("image.msg_assign_backdrop_changed"),
+		})
 		return
 	}
 

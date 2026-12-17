@@ -331,7 +331,7 @@ func TestHandleFanartSlotAssign_NotifiesCrossArtistCollision(t *testing.T) {
 		t.Fatalf("setting platform ID: %v", err)
 	}
 
-	body := `{"connection_id":"conn-emby","platform_index":0}`
+	body := `{"connection_id":"conn-emby","platform_index":0,"sha256":"` + sha256Hex(jpegBytes) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/artists/"+a.ID+"/images/fanart/0/assign", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.SetPathValue("id", a.ID)

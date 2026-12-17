@@ -175,21 +175,26 @@ templ PlatformBackdropsPanel(artistID string, connections []PlatformBackdropConn
 								<div class="p-1 text-center">
 									<span class="text-xs text-gray-500 dark:text-gray-400">{ tf(ctx, "image.backdrop_index", strconv.Itoa(bd.Index)) }</span>
 								</div>
-								<button
-									type="button"
-									class="absolute top-1 right-1 z-10 hidden group-hover:block text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
-									hx-post={ fmt.Sprintf("/api/v1/artists/%s/images/fanart/%d/assign", artistID, bd.NextSlot) }
-									hx-vals={ hxValsJSONAny(map[string]any{
+								if bd.SHA256 != "" {
+									<button
+										type="button"
+										class="absolute top-1 right-1 z-10 hidden group-hover:block text-xs px-2 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
+										hx-post={ fmt.Sprintf("/api/v1/artists/%s/images/fanart/%d/assign", artistID, bd.NextSlot) }
+										hx-vals={ hxValsJSONAny(map[string]any{
 									"connection_id":  conn.ConnectionID,
 									"platform_index": bd.Index,
+									"sha256":         bd.SHA256,
 								}) }
-									hx-confirm={ t(ctx, "image.confirm_assign_backdrop") }
-									hx-swap="none"
-									data-sw-requires-image-write
-									title={ t(ctx, "image.disabled_during_conflict") }
-								>
-									{ t(ctx, "image.assign") }
-								</button>
+										hx-confirm={ t(ctx, "image.confirm_assign_backdrop") }
+										hx-swap="none"
+										data-sw-requires-image-write
+										title={ t(ctx, "image.disabled_during_conflict") }
+									>
+										{ t(ctx, "image.assign") }
+									</button>
+								} else {
+									<p class="px-1 pb-1 text-center text-xs text-amber-700 dark:text-amber-400">{ t(ctx, "image.assign_unverified") }</p>
+								}
 							</div>
 						}
 					</div>
@@ -211,5 +216,6 @@ type PlatformBackdropConnectionData struct {
 type PlatformBackdropItemData struct {
 	Index        int
 	ThumbnailURL string
-	NextSlot     int // The next available local fanart slot index
+	NextSlot     int    // The next available local fanart slot index
+	SHA256       string // sha256 of the full-size image shown; empty shows a note instead of Assign
 }

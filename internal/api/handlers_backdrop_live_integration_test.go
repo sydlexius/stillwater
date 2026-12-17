@@ -361,7 +361,11 @@ func TestLiveJellyfin_HandleFanartSlotAssign_DoesNotInflate(t *testing.T) {
 		func(*liveHandlerHarness, int) {},
 		func(h *liveHandlerHarness, _ int) {
 			slot := len(h.localFiles())
-			body := fmt.Sprintf(`{"connection_id":"conn-jf","platform_index":%d}`, h.preCount-1)
+			shown, _, err := h.client.GetArtistBackdrop(h.ctx, h.itemID, h.preCount-1)
+			if err != nil {
+				h.t.Fatalf("reading backdrop to hash: %v", err)
+			}
+			body := fmt.Sprintf(`{"connection_id":"conn-jf","platform_index":%d,"sha256":%q}`, h.preCount-1, sha256Hex(shown))
 			h.do(http.MethodPost, fmt.Sprintf("/api/v1/artists/%s/images/fanart/%d/assign", h.artist.ID, slot), body)
 		})
 }
