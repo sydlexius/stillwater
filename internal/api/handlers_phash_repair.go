@@ -39,7 +39,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"regexp"
 	"time"
 
 	"github.com/sydlexius/stillwater/internal/rule"
@@ -99,9 +98,6 @@ type phashRemediateRequest struct {
 	// null).
 	Expect json.RawMessage `json:"expect"`
 }
-
-// sha256HexRe is the exact shape of a digest in Expect: 64 lowercase hex chars.
-var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // validateExpect checks the allow-list at the API boundary and returns it as a
 // set for the pipeline, plus an error message (empty on success) for a 400. An
