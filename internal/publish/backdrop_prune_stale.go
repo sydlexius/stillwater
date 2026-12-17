@@ -177,6 +177,10 @@ func (p *Publisher) staleFanartNames(ctx context.Context) (primary string, all [
 // only so a test can fail the second and later listings; nothing else assigns it.
 var discoverNamedFanart = img.DiscoverFanart
 
+// hashLocalFanart hashes one local file. A package variable only so a test can
+// make a read fail with a stalled-mount refusal; nothing else assigns it.
+var hashLocalFanart = img.HashFile
+
 // readStaleLocal reads the artist's local fanart for one target. Not called by
 // the prune engine yet; the next slice of #3175 connects it. The contract: it
 // runs inside pruneOneTarget, under the target lock and after the platform
@@ -215,18 +219,27 @@ func (p *Publisher) readStaleLocal(ctx context.Context, a *artist.Artist, total 
 		return nil, nil, false, &pruneSkipError{PruneSkipPartialMount, fmt.Sprintf("stale tier skipped: %d fanart file(s) visible, %d recorded", len(paths), recorded)}
 	}
 	byPath := make(map[string]localSlot)
-	hashOf := func(fp string) localSlot {
+	// An ordinary read failure makes that one file unreadable (the whole target
+	// is then refused below). A cancellation or a stalled mount (the process-wide
+	// stalled-read cap) says every REMAINING read would fail too, so it aborts at
+	// once as an error, not as "unreadable files".
+	hashOf := func(fp string) (localSlot, error) {
 		if s, ok := byPath[fp]; ok {
-			return s
+			return s, nil
 		}
-		h, hErr := img.HashFile(ctx, fp, false)
+		h, hErr := hashLocalFanart(ctx, fp, false)
+		if distrust := img.ReadFailureDistrustsLoop(ctx, hErr); distrust != nil {
+			return localSlot{}, fmt.Errorf("stale tier: reading local fanart: %w", distrust)
+		}
 		sum, ok := hexTo32(h.Content)
 		byPath[fp] = localSlot{hash: sum, ok: hErr == nil && ok}
-		return byPath[fp]
+		return byPath[fp], nil
 	}
 	slots = make([]localSlot, len(paths))
 	for i, fp := range paths {
-		slots[i] = hashOf(fp)
+		if slots[i], err = hashOf(fp); err != nil {
+			return nil, nil, false, err
+		}
 	}
 	anyLocal = make(map[[32]byte]bool)
 	for _, name := range names {
@@ -235,15 +248,14 @@ func (p *Publisher) readStaleLocal(ctx context.Context, a *artist.Artist, total 
 			return nil, nil, false, fmt.Errorf("stale tier skipped: listing local fanart: %w", dErr)
 		}
 		for _, fp := range named {
-			if s := hashOf(fp); s.ok {
+			s, hErr := hashOf(fp)
+			if hErr != nil {
+				return nil, nil, false, hErr
+			}
+			if s.ok {
 				anyLocal[s.hash] = true
 			}
 		}
-	}
-	// hashOf drops HashFile's error, so a context canceled while hashing would
-	// read as unreadable files. Cancellation is an error, not a policy skip.
-	if cErr := ctx.Err(); cErr != nil {
-		return nil, nil, false, fmt.Errorf("stale tier: reading local fanart: %w", cErr)
 	}
 	unreadable := 0
 	for _, s := range byPath {

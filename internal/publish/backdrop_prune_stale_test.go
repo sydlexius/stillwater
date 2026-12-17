@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/sydlexius/stillwater/internal/artist"
+	img "github.com/sydlexius/stillwater/internal/image"
 	"github.com/sydlexius/stillwater/internal/platform"
 )
 
@@ -201,6 +203,43 @@ func TestReadStaleLocal_CancelDuringFinalListingIsAnError(t *testing.T) {
 	var skip *pruneSkipError
 	if !errors.Is(err, context.Canceled) || errors.As(err, &skip) {
 		t.Errorf("err = %v, want one matching context.Canceled and not a skip", err)
+	}
+}
+
+// TestReadStaleLocal_StalledMountIsAnError: a stalled-read refusal (the mount
+// stopped answering while the context is live) aborts the read as an error in
+// BOTH hashing loops, not as "unreadable local fanart".
+func TestReadStaleLocal_StalledMountIsAnError(t *testing.T) {
+	for _, tc := range []struct{ name, fail string }{
+		{"slot loop", "fanart2.jpg"},
+		{"named-listing loop", "extra.jpg"}, // a file that is not a slot
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for i, f := range []string{"fanart.jpg", "fanart2.jpg", "fanart3.jpg", "fanart4.jpg", "extra.jpg"} {
+				if err := os.WriteFile(filepath.Join(dir, f), []byte{byte(i), 3}, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := New(Deps{Logger: silentLogger()})
+			p.artistImages = fanartRows(4)
+			origHash, origList := hashLocalFanart, discoverNamedFanart
+			t.Cleanup(func() { hashLocalFanart, discoverNamedFanart = origHash, origList })
+			discoverNamedFanart = func(context.Context, string, string) ([]string, error) {
+				return []string{filepath.Join(dir, "extra.jpg")}, nil
+			}
+			hashLocalFanart = func(ctx context.Context, path string, perceptual bool) (img.FileHashes, error) {
+				if filepath.Base(path) == tc.fail {
+					return img.FileHashes{}, fmt.Errorf("reading %s: %w", path, img.ErrTooManyStalledReads)
+				}
+				return origHash(ctx, path, perceptual)
+			}
+			_, _, _, err := p.readStaleLocal(context.Background(), &artist.Artist{ID: "a1", Path: dir}, 5)
+			var skip *pruneSkipError
+			if !errors.Is(err, img.ErrTooManyStalledReads) || errors.As(err, &skip) {
+				t.Errorf("err = %v, want one matching ErrTooManyStalledReads and not a skip", err)
+			}
+		})
 	}
 }
 
