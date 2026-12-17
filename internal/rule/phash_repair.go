@@ -205,7 +205,8 @@ type PHashSlotOutcome struct {
 	MatchedArtistName string `json:"matched_artist_name,omitempty"`
 
 	// Action is "removed", "skipped" (reason content_changed when the file
-	// changed after it was verified), "would-remove" (dry run), or "failed"
+	// changed after it was verified, read_failed when the staged file could
+	// not be re-read), "would-remove" (dry run), or "failed"
 	// (staged for removal, but the renumber/commit did not confirm, so the
 	// staged tombs were rolled back and nothing was removed).
 	Action string `json:"action"`
@@ -828,13 +829,20 @@ func (p *Pipeline) reverifyMatchedCounterpart(ctx context.Context, primaryName, 
 // confirmed maps a slot index to the sha256 verified for it. The quarantine
 // copy was checked against that digest, but the path could have been swapped
 // since, and unlinking it would destroy a file nobody approved. So after the
-// rename the TOMB's bytes are hashed (the tomb cannot be touched by a writer
-// that knows only the original name, so this read is race-free): on a mismatch
-// or read failure the tomb is put back (refusing to overwrite an occupied
-// path), the path stays a survivor in its original position, and the slot is
-// returned in skipped. The other slots proceed. If the tomb cannot be put
-// back, the whole artist rolls back through the existing error path and the
-// tomb is left in place. If every slot is skipped, nothing is renumbered.
+// rename the TOMB's bytes are hashed. Stillwater itself writes by temp file
+// plus rename, so none of its own writes can reach the tomb. A different
+// program that already holds the original file open for writing CAN still
+// write to the tomb after this check, so the check narrows that window rather
+// than closing it for such writers. On a mismatch or read failure the tomb is
+// put back (refusing to overwrite an occupied path), the path stays a survivor
+// in its original position, and the slot is returned in skipped, mapped to
+// its reason: content_changed for bytes that were read and differ, read_failed
+// for an ordinary read error. A canceled context or a stalled library mount
+// (img.ReadFailureDistrustsLoop) puts the tomb back and aborts the whole
+// artist instead, since the next slot would read the same mount. The other
+// slots proceed. If the tomb cannot be put back, the whole artist rolls back
+// through the existing error path and the tomb is left in place. If every slot
+// is skipped, nothing is renumbered.
 //
 // Mirrors ImageDuplicateFixer.deleteDuplicateFanartWithRollback, including its
 // refusal to restore onto an occupied path: RenumberFanart's own best-effort
@@ -858,10 +866,10 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 	paths []string,
 	confirmed map[int]string,
 	opID string,
-) (removedNames []string, skipped map[int]bool, err error) {
+) (removedNames []string, skipped map[int]string, err error) {
 	type stagedSlot struct{ origPath, tombPath string }
 	var staged []stagedSlot
-	skipped = make(map[int]bool)
+	skipped = make(map[int]string)
 	survivors := make([]string, 0, len(paths))
 
 	// restoreTomb renames a tomb back to its original path, refusing to
@@ -910,15 +918,26 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 		// Hash what was actually renamed. A mismatch means the file was swapped
 		// after verification: it is not what the operator approved, so it stays.
 		if got, hErr := tombSHA256(ctx, tombPath); hErr != nil || got != want {
+			// Only bytes that were read and differ are "content_changed"; a
+			// failed read says nothing about the content.
+			reason, what := tombSkipReason(hErr)
 			p.logger.Warn("phash back-out: staged backdrop is not the verified content; putting it back",
 				slog.String("op_id", opID), slog.String("artist", a.Name),
-				slog.String("file", filepath.Base(path)), slog.Any("read_error", hErr))
+				slog.String("file", filepath.Base(path)), slog.String("reason", reason),
+				slog.Any("read_error", hErr))
 			if rbErr := restoreTomb(path, tombPath); rbErr != nil {
 				return nil, nil, wrapWithRollbackErrs(append(restoreStaged(), rbErr.Error()),
-					fmt.Errorf("backdrop %s changed after it was verified and could not be put back for %s", filepath.Base(path), a.Name))
+					fmt.Errorf("backdrop %s %s and could not be put back for %s", filepath.Base(path), what, a.Name))
+			}
+			// A cancellation or stalled mount is a fact about the whole mount, not
+			// this slot: abort the artist (the tomb is already back) rather than
+			// report it as a per-slot skip and read the same mount again.
+			if abort := img.ReadFailureDistrustsLoop(ctx, hErr); abort != nil {
+				return nil, nil, wrapWithRollbackErrs(restoreStaged(),
+					fmt.Errorf("re-reading staged backdrop %s for %s: %w", filepath.Base(path), a.Name, abort))
 			}
 			survivors = append(survivors, path) // original order: paths is walked in order
-			skipped[i] = true
+			skipped[i] = reason
 			continue
 		}
 		staged = append(staged, stagedSlot{origPath: path, tombPath: tombPath})
@@ -948,14 +967,30 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 	return removedNames, skipped, nil
 }
 
+// skipReasonReadFailed is the skip reason for a staged slot whose tomb could
+// not be re-read: the slot was put back untouched, and nothing is claimed about
+// its content.
+const skipReasonReadFailed = "read_failed"
+
+// tombSkipReason names why a staged slot was put back, and how the error text
+// should describe it: a failed read says nothing about the content, so only
+// bytes that were read and differ are content_changed.
+func tombSkipReason(readErr error) (reason, what string) {
+	if readErr != nil {
+		return skipReasonReadFailed, "could not be re-read after staging"
+	}
+	return "content_changed", "changed after it was verified"
+}
+
 // stampStagedOutcomes records each pending outcome as removed, or as skipped
-// (content_changed) when its slot was put back, and returns the quarantine
-// entries of the removed slots, keeping pending and quarantined in step.
-func stampStagedOutcomes(pending []PHashSlotOutcome, quarantined []img.RepairEntry, skipped map[int]bool, result *PHashRemediateResult) []img.RepairEntry {
+// (with the reason from skipped) when its slot was put back, and returns the
+// quarantine entries of the removed slots, keeping pending and quarantined in
+// step.
+func stampStagedOutcomes(pending []PHashSlotOutcome, quarantined []img.RepairEntry, skipped map[int]string, result *PHashRemediateResult) []img.RepairEntry {
 	var removedEntries []img.RepairEntry
 	for i := range pending {
-		if skipped[pending[i].SlotIndex] {
-			pending[i].Action, pending[i].Reason = "skipped", "content_changed"
+		if reason, wasSkipped := skipped[pending[i].SlotIndex]; wasSkipped {
+			pending[i].Action, pending[i].Reason = "skipped", reason
 			result.SlotsSkipped++
 		} else {
 			pending[i].Action = "removed"

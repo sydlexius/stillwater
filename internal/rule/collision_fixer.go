@@ -91,6 +91,12 @@ func (f *CrossArtistBackdropCollisionFixer) Fix(ctx context.Context, a *artist.A
 	if fixed {
 		msg = fmt.Sprintf("Backed out %d colliding backdrop slot(s); restorable via op %s", res.SlotsRemoved, res.OpID)
 	}
+	// The local removal stands, but a failed platform step means a media server
+	// may still hold the picture. Say so rather than reporting a clean fix. Only
+	// the count goes in the message: failure text is never echoed to the user.
+	if n := len(res.PlatformFailures); n > 0 {
+		msg += fmt.Sprintf(". The local copy was removed, but media servers may still hold the picture (%d platform step(s) did not complete)", n)
+	}
 	f.logger.Info("cross-artist backdrop collision fix",
 		slog.String("artist_id", a.ID),
 		slog.Bool("fixed", fixed),

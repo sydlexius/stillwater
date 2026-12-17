@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/sydlexius/stillwater/internal/artist"
@@ -84,6 +85,42 @@ func TestCollisionFixer_Fix_BacksOutForRightArtist_NotDryRun(t *testing.T) {
 	}
 	if res.RuleID != RuleCrossArtistBackdropCollision {
 		t.Errorf("RuleID = %q, want the collision rule", res.RuleID)
+	}
+}
+
+// TestCollisionFixer_Fix_PlatformFailuresAreReported: the local removal stands,
+// but the message must say media servers may still hold the picture, and must
+// not echo any failure text.
+func TestCollisionFixer_Fix_PlatformFailuresAreReported(t *testing.T) {
+	const secret = "https://emby.example/Items/42?api_key=SECRET"
+	rem := &fakeCollisionRemediator{result: PHashRemediateResult{
+		OpID: "op-9", SlotsRemoved: 1,
+		PlatformFailures: []PHashPlatformFailure{{ArtistID: "a1", FileName: "/lib/a1/fanart2.jpg", ConnectionID: "c1", Error: secret}},
+	}}
+	f := NewCrossArtistBackdropCollisionFixer(slog.Default())
+	f.SetRemediator(rem)
+
+	res, err := f.Fix(context.Background(), &artist.Artist{ID: "a1"}, &Violation{RuleID: RuleCrossArtistBackdropCollision})
+	if err != nil {
+		t.Fatalf("Fix returned error: %v", err)
+	}
+	if !res.Fixed {
+		t.Fatal("precondition: the local removal happened, so Fixed must be true")
+	}
+	if !strings.Contains(res.Message, "local copy was removed, but media servers may still hold the picture") {
+		t.Errorf("message does not warn about the media servers: %q", res.Message)
+	}
+	for _, leak := range []string{secret, "SECRET", "/lib/a1", "fanart2.jpg", "c1"} {
+		if strings.Contains(res.Message, leak) {
+			t.Errorf("message leaks %q: %q", leak, res.Message)
+		}
+	}
+
+	// A clean run must keep its plain message.
+	rem.result.PlatformFailures = nil
+	res, _ = f.Fix(context.Background(), &artist.Artist{ID: "a1"}, &Violation{RuleID: RuleCrossArtistBackdropCollision})
+	if strings.Contains(res.Message, "media servers") {
+		t.Errorf("clean run must not warn: %q", res.Message)
 	}
 }
 

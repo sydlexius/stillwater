@@ -254,6 +254,11 @@ func TestPHashMismatchRemediate_ExpectValidation(t *testing.T) {
 		{"too short", `{"artist_id":"art-a","expect":["abc123"]}`, "64 lowercase hex"},
 		{"one bad entry among good ones", `{"artist_id":"art-a","expect":["` + good + `","zz"]}`, "64 lowercase hex"},
 		{"with all_artists", `{"all_artists":true,"expect":["` + good + `"]}`, "cannot be combined with all_artists"},
+		// An explicit null must not decode like an omitted field: that would
+		// silently drop the precondition on a destructive call.
+		{"null", `{"artist_id":"art-a","expect":null}`, "must not be null"},
+		{"null with all_artists", `{"all_artists":true,"expect":null}`, "must not be null"},
+		{"not an array", `{"artist_id":"art-a","expect":"` + good + `"}`, "array of sha256"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

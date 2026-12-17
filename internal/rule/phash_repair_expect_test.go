@@ -528,6 +528,76 @@ func TestRemediatePHashMismatches_SwappedSlotSurvivesAndOthersAreRemoved(t *test
 	}
 }
 
+// TestRemediatePHashMismatches_UnreadableTombIsReadFailedNotContentChanged
+// makes the staged tomb unreadable. Nothing was read, so reporting
+// content_changed would claim something unknown: the slot is put back and
+// skipped with its own reason, and the other slot is still removed.
+func TestRemediatePHashMismatches_UnreadableTombIsReadFailedNotContentChanged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-000 files; the unreadable-tomb fixture cannot be built")
+	}
+	p, db := newPHashRepairPipeline(t)
+	dirA := seedTwoPollutedLibrary(t, db)
+	p.stageHook = func(point, path string) {
+		if point == "after_rename" && filepath.Base(path) == "fanart2.jpg" {
+			tomb := path + phashTombSuffix
+			if err := os.Chmod(tomb, 0o000); err != nil {
+				t.Errorf("chmod tomb: %v", err)
+			}
+			if _, err := os.ReadFile(tomb); err == nil {
+				t.Errorf("precondition: the tomb must be unreadable")
+			}
+		}
+	}
+	res := remediateA(t, p, PHashRemediateOpts{})
+	got := map[int]string{}
+	for _, o := range res.Outcomes {
+		got[o.SlotIndex] = o.Action + "/" + o.Reason
+	}
+	if got[1] != "skipped/read_failed" || got[3] != "removed/" || res.SlotsRemoved != 1 || res.SlotsSkipped != 1 {
+		t.Errorf("outcomes by slot = %v removed=%d skipped=%d, want slot 1 skipped/read_failed and slot 3 removed",
+			got, res.SlotsRemoved, res.SlotsSkipped)
+	}
+	// The tomb went back to the original path (it is the same file, still mode 000).
+	if err := os.Chmod(filepath.Join(dirA, "fanart2.jpg"), 0o644); err != nil {
+		t.Fatalf("the slot must be back at its original path: %v", err)
+	}
+	fileHolds(t, dirA, "fanart.jpg", 0)
+	fileHolds(t, dirA, "fanart2.jpg", 1)
+	fileHolds(t, dirA, "fanart3.jpg", 2)
+}
+
+// TestRemediatePHashMismatches_CanceledTombReadAbortsAndPutsTheTombBack cancels
+// the context right after the first slot is staged. A cancellation is about the
+// whole run, not that slot: the tomb must be put back, the run must abort
+// without removing the next slot, and no slot may be reported content_changed.
+func TestRemediatePHashMismatches_CanceledTombReadAbortsAndPutsTheTombBack(t *testing.T) {
+	p, db := newPHashRepairPipeline(t)
+	dirA := seedTwoPollutedLibrary(t, db)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p.stageHook = func(point, path string) {
+		if point == "after_rename" && filepath.Base(path) == "fanart2.jpg" {
+			cancel()
+		}
+	}
+	res, err := p.RemediatePHashMismatches(ctx, PHashMismatchScope{ArtistID: "art-a"}, PHashRemediateOpts{})
+	if err == nil && res.Failures == 0 {
+		t.Errorf("a canceled run must report an error or a failure; got %+v", res)
+	}
+	for _, o := range res.Outcomes {
+		if o.Reason == "content_changed" {
+			t.Errorf("a canceled read is not a content change: %+v", o)
+		}
+	}
+	if res.SlotsRemoved != 0 {
+		t.Errorf("slots_removed = %d, want 0", res.SlotsRemoved)
+	}
+	for slot, name := range []string{"fanart.jpg", "fanart2.jpg", "fanart3.jpg", "fanart4.jpg"} {
+		fileHolds(t, dirA, name, slot)
+	}
+}
+
 // TestRemediatePHashMismatches_SwappedSlotOnOccupiedPathRollsBack makes a third
 // writer take the swapped slot's path right after it was staged, so the tomb
 // cannot be put back. The artist rolls back, nothing is overwritten, and the

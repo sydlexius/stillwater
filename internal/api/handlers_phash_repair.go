@@ -31,6 +31,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,21 +89,35 @@ type phashRemediateRequest struct {
 	// the operator previewed, taken from content_sha256 on a dry run's
 	// outcomes. When present, a slot is removed only if its live content is in
 	// the list; others are skipped with reason "not_previewed". Omitted means
-	// no constraint. A present-but-empty list is a 400, never "no constraint".
-	Expect []string `json:"expect"`
+	// no constraint. A present-but-empty list and an explicit null are both a
+	// 400, never "no constraint".
+	//
+	// Kept as raw JSON, not []string: a []string decodes null and an absent
+	// field to the same nil slice, so a client that sent null would silently
+	// lose the precondition on a destructive call. The raw bytes keep the two
+	// apart (an absent field leaves it empty; null arrives as the literal
+	// null).
+	Expect json.RawMessage `json:"expect"`
 }
 
 // sha256HexRe is the exact shape of a digest in Expect: 64 lowercase hex chars.
 var sha256HexRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // validateExpect checks the allow-list at the API boundary and returns it as a
-// set for the pipeline, plus an error message (empty on success) for a 400. A
-// nil request list (field omitted or null) yields a nil set, which
-// the pipeline reads as "no constraint"; a non-nil list always yields a
+// set for the pipeline, plus an error message (empty on success) for a 400. An
+// omitted field yields a nil set, which the pipeline reads as "no constraint";
+// an explicit null is a 400 (also with all_artists), and a list always yields a
 // non-nil, non-empty set.
-func validateExpect(expect []string, allArtists bool) (map[string]struct{}, string) {
-	if expect == nil {
+func validateExpect(raw json.RawMessage, allArtists bool) (map[string]struct{}, string) {
+	if len(raw) == 0 {
 		return nil, ""
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, "expect must not be null; omit it for no constraint"
+	}
+	var expect []string
+	if err := json.Unmarshal(raw, &expect); err != nil {
+		return nil, "expect must be an array of sha256 strings"
 	}
 	if allArtists {
 		return nil, "expect cannot be combined with all_artists"

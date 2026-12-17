@@ -384,10 +384,10 @@ func QuarantineImageVerified(ctx context.Context, dir, opID, srcPath string, ent
 // mutator takes. Matching is by stored name (both sides through storedNameOf,
 // see ConsumeRepairEntry) so an entry with an empty StoredName cannot silently
 // match nothing. An empty targets slice is a no-op: there is nothing to record
-// and rewriting the manifest would only churn it. A caller for whom no entry
-// matches gets nil, not an error -- the same idempotent posture as
-// ConsumeRepairEntry, since a retried delete may legitimately find the entry
-// already consumed.
+// and rewriting the manifest would only churn it. A missing manifest or a
+// missing entry is an ERROR, unlike ConsumeRepairEntry's idempotent no-op: the
+// caller records targets right after its own removal, so the entry must exist,
+// and returning nil would make restore targets that were never saved look saved.
 func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry RepairEntry, targets []RepairPlatformTarget) error {
 	if _, err := repairOpDir(dir, opID); err != nil {
 		return err
@@ -403,8 +403,11 @@ func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry 
 	// Locked helper: this goroutine already holds the mutex and it is not
 	// reentrant. See readRepairManifestLocked.
 	m, err := readRepairManifestLocked(ctx, dir, opID)
-	if err != nil || m == nil {
+	if err != nil {
 		return err
+	}
+	if m == nil {
+		return fmt.Errorf("recording platform targets: no repair manifest for operation %q", opID)
 	}
 
 	// BOTH sides derived through storedNameOf: matching a derived name against
@@ -419,7 +422,7 @@ func SetRepairEntryPlatformTargets(ctx context.Context, dir, opID string, entry 
 		}
 	}
 	if !found {
-		return nil
+		return fmt.Errorf("recording platform targets: no manifest entry %q in operation %q", stored, opID)
 	}
 	return writeRepairManifest(dir, opID, m)
 }

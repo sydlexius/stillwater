@@ -3988,7 +3988,10 @@ paths:
         and then deletes the mirrored copy from every connected platform the
         artist is mapped to. The platform delete runs only AFTER the
         authoritative on-disk removal commits -- a fuzzy perceptual match never
-        authorizes a delete on its own. Quarantined bytes are retained so a
+        authorizes a delete on its own. Known limit: the platform delete finds
+        pictures by perceptual similarity, so it can also remove a lookalike on
+        the media server that a dry-run preview did not list (to be closed in
+        slice 2 of #2882). Quarantined bytes are retained so a
         false positive is fully recoverable via
         /reports/phash-mismatch/restore. Set dry_run to preview without
         mutating anything. Scope to one artist with artist_id, or set
@@ -4033,9 +4036,9 @@ paths:
                     present, a slot is quarantined ONLY if its live on-disk
                     sha256 is in this list; every other flagged slot is skipped
                     with reason not_previewed and left on disk. Omit it for no
-                    constraint. An empty array is rejected (400), never treated
-                    as "no constraint". Single-artist scope only: combining it
-                    with all_artists is rejected (400).
+                    constraint. An empty array and an explicit null are both
+                    rejected (400), never treated as "no constraint". Single-artist
+                    scope only: combining it with all_artists is rejected (400).
                 tolerance:
                   description: >-
                     Override the similarity cutoff. Omit (or 0) to use the
@@ -4124,7 +4127,10 @@ paths:
                             Why a slot was skipped or failed. "not_previewed"
                             means the slot's live content_sha256 was not in the
                             request's expect list, so it was left on disk.
-                            "content_changed": the file changed after verification.
+                            "content_changed": the file was read and its
+                            content differs from what was verified. "read_failed":
+                            the staged file could not be re-read, so nothing is
+                            known about its content; it was put back untouched.
                         content_sha256:
                           type: string
                           description: >-
@@ -4141,8 +4147,12 @@ paths:
                   platform_failures:
                     type: array
                     description: >-
-                      Platform deletes that failed. The local removal still
-                      stands; the platform may still hold the polluted picture.
+                      Platform steps that did not complete. The local removal
+                      still stands. Two cases, told apart by error: the delete
+                      on the media server failed, so the server may still hold
+                      the polluted picture; or the picture was deleted there,
+                      but the target needed to restore it could not be saved,
+                      so a later restore will not put it back on that server.
                       There is one item per backdrop and connection (not
                       deduplicated), each naming the artist and file. error is
                       one of a small set of fixed messages, never raw platform
@@ -4165,8 +4175,9 @@ paths:
           description: >-
             Invalid scope (neither artist_id nor all_artists, or both at once),
             a malformed body, a tolerance outside (0, 1], or an invalid expect
-            (empty array, an entry that is not 64 lowercase hex characters, or
-            expect combined with all_artists).
+            (null, empty array, a value that is not an array, an entry that is
+            not 64 lowercase hex characters, or expect combined with
+            all_artists).
           content:
             application/json:
               schema:
@@ -4459,7 +4470,8 @@ paths:
                   platform_already_present:
                     type: integer
                     description: >-
-                      Platform targets that already held the picture, so nothing
+                      Platform targets that already held a similar picture (a
+                      perceptual match, not necessarily identical), so nothing
                       was uploaded.
                   platform_failures:
                     type: array
