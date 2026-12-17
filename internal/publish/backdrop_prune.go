@@ -1099,6 +1099,8 @@ func (p *Publisher) pruneOneArtist(ctx context.Context, a *artist.Artist, scope 
 //
 // staleFor is the freshly loaded artist when the stale tier (#3175) is on and
 // the artist passed its artist-level checks; nil means the tier skips here.
+// planStaleTail reloads the artist again under the lock so a lock set while the
+// target waited still holds.
 func (p *Publisher) pruneOneTarget(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, client backdropPruneClient, scope PlatformBackdropPruneScope, opts perceptualPruneOpts, staleFor *artist.Artist, result *PlatformBackdropPruneResult) {
 	// Locked WITHOUT announcing a write. A dry run writes nothing, and a live
 	// run is announced by pruneOneArtist once it has finished: announcing at

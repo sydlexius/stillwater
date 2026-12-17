@@ -219,18 +219,15 @@ func addPruneSkip(result *PlatformBackdropPruneResult, artistID, connID, reason 
 	result.Skipped = append(result.Skipped, sk)
 }
 
-// staleArtistChecks reloads the artist and applies the checks that need no
-// platform or local read. A *pruneSkipError declines by policy; any other error
-// is a failure. A doubt is never a "yes".
-//
-// The reload means a lock set after the caller's snapshot still holds (one
-// extra read per Emby target; the checks repeat for each). S3 must re-check the
-// lock before each delete, since a run can outlast it.
-func (p *Publisher) staleArtistChecks(ctx context.Context, a *artist.Artist) (*artist.Artist, error) {
+// reloadForStale reloads the artist and applies the checks that need only the
+// artist row: a wired lookup, a found artist, not locked, and a library path.
+// A *pruneSkipError declines by policy; any other error is a failure. A doubt
+// is never a "yes".
+func (p *Publisher) reloadForStale(ctx context.Context, artistID string) (*artist.Artist, error) {
 	if p.artistGetter == nil {
 		return nil, errors.New("stale tier skipped: artist lookup not wired")
 	}
-	fresh, err := p.artistGetter.GetByID(ctx, a.ID, artist.HydrateOpts{})
+	fresh, err := p.artistGetter.GetByID(ctx, artistID, artist.HydrateOpts{})
 	if err != nil {
 		return nil, fmt.Errorf("stale tier skipped: reloading artist: %w", err)
 	}
@@ -244,6 +241,19 @@ func (p *Publisher) staleArtistChecks(ctx context.Context, a *artist.Artist) (*a
 	// answered first: the library lookup of an empty path says nothing.
 	if fresh.Path == "" {
 		return nil, &pruneSkipError{PruneSkipNoLocalFolder, "stale tier skipped: artist has no library folder"}
+	}
+	return fresh, nil
+}
+
+// staleArtistChecks reloads the artist and applies the checks that need no
+// platform or local read, including the library lookup. It runs before the
+// target lock, so the lookup can wait there without blocking a writer;
+// planStaleTail calls reloadForStale again under the lock before planning.
+// S3 must re-check the lock before each delete, since a run can outlast it.
+func (p *Publisher) staleArtistChecks(ctx context.Context, a *artist.Artist) (*artist.Artist, error) {
+	fresh, err := p.reloadForStale(ctx, a.ID)
+	if err != nil {
+		return nil, err
 	}
 	// Shared filesystem: Emby can bind library files to the item, and an API
 	// delete there can unlink a file on disk (#3151). Not being able to look is
@@ -403,14 +413,27 @@ func hexTo32(h string) (sum [32]byte, ok bool) {
 }
 
 // planStaleTail adds the stale tier's candidates to the target's existing
-// (exact and perceptual) plan and returns the union, descending by index. Any
-// decline returns the existing plan unchanged, so the tier can only add entries
-// on a fully successful read.
+// (exact and perceptual) plan and returns the union, descending by index. It
+// runs under the target lock and reloads the artist first, so a lock set while
+// the target waited still holds. Any decline returns the existing plan
+// unchanged, so the tier can only add entries on a fully successful read.
 func (p *Publisher) planStaleTail(ctx context.Context, a *artist.Artist, conn *connection.Connection, pid artist.PlatformID, scan backdropScan, result *PlatformBackdropPruneResult) []redundantBackdrop {
 	decline := func(err error) []redundantBackdrop {
 		recordStaleDecline(p, result, a.ID, pid.ConnectionID, err)
 		return scan.redundant
 	}
+	// Re-check the artist under the target lock. A locked artist is recorded
+	// artist-wide, exactly as staleGate records it (empty connection id, once).
+	fresh, err := p.reloadForStale(ctx, a.ID)
+	if err != nil {
+		var skip *pruneSkipError
+		if errors.As(err, &skip) && skip.reason == PruneSkipLockedArtist {
+			recordStaleDecline(p, result, a.ID, "", err)
+			return scan.redundant
+		}
+		return decline(err)
+	}
+	a = fresh
 	// A missing ledger is a wiring bug, reported as a failure so it can never
 	// pass for a clean "no tail" answer.
 	if p.pushReader == nil {

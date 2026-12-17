@@ -516,6 +516,65 @@ func TestStalePrune_LocalFileLandingWhileWaiting(t *testing.T) {
 	}
 }
 
+// TestStalePrune_ArtistLockedWhileWaiting: the stale tier re-checks the artist
+// lock under the target lock before planning. A lock the operator sets while
+// the run waits for the target must stop the stale plan (recorded once,
+// artist-wide) while the exact tier's plan is still returned unchanged.
+func TestStalePrune_ArtistLockedWhileWaiting(t *testing.T) {
+	ctx := context.Background()
+	A, B, X := bandJPEG(t, 81), bandJPEG(t, 82), bandJPEG(t, 83)
+	// Peer holds [A,B,X,A]: X is a proven stale tail slot (pushed per the
+	// ledger), and the trailing A is an exact duplicate of slot 0.
+	fx := newStaleFx(t, connection.TypeEmby, [][]byte{A, B, X, A}, 2)
+	fx.record(t, X)
+
+	// Precondition: without the lock change the same setup plans the stale
+	// tail slot alongside the exact duplicate.
+	control := fx.run(t, fx.dryScope)
+	if len(control.Plan) != 2 {
+		t.Fatalf("precondition: control plan %+v, want the exact duplicate and the stale tail", control.Plan)
+	}
+	if control.Plan[0].Index != 3 || control.Plan[0].Tier != PruneTierExact ||
+		control.Plan[1].Index != 2 || control.Plan[1].Tier != PruneTierStale {
+		t.Fatalf("precondition: control plan %+v, want exact slot 3 then stale slot 2", control.Plan)
+	}
+
+	hit := make(chan struct{})
+	fx.p.libraryService = libResolver{lib: &library.Library{SharedFSStatus: library.SharedFSNone}, hit: hit, once: &sync.Once{}}
+	unlock := fx.p.lockPhashTargetQuiet(fx.connID, "p1") // a push holds the target
+	done := make(chan PlatformBackdropPruneResult)
+	go func() {
+		res, _ := fx.p.PrunePlatformBackdropDuplicates(context.Background(), PlatformBackdropPruneScope{ArtistID: fx.a.ID, DryRun: true, StaleTail: true})
+		done <- res
+	}()
+	<-hit // the run is past its artist-level checks and heading for the lock
+	time.Sleep(200 * time.Millisecond)
+
+	if err := fx.svc.Lock(ctx, fx.a.ID, "user"); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	res := <-done
+
+	for _, e := range res.Plan {
+		if e.Tier == PruneTierStale {
+			t.Errorf("locked artist: stale entry %+v was planned, want none", e)
+		}
+	}
+	if len(res.Plan) != 1 || res.Plan[0].Index != 3 || res.Plan[0].Tier != PruneTierExact || res.Plan[0].Outcome != PrunePlanPlanned {
+		t.Errorf("locked artist: plan %+v, want only the exact duplicate at slot 3", res.Plan)
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0] != (PlatformBackdropPruneSkip{ArtistID: fx.a.ID, Reason: PruneSkipLockedArtist}) {
+		t.Errorf("locked artist: skipped %+v, want exactly the artist-wide %q skip", res.Skipped, PruneSkipLockedArtist)
+	}
+	if len(res.Failures) != 0 {
+		t.Errorf("locked artist: failures %v, want none", res.Failures)
+	}
+	if n := fx.peer.DeleteCount(); n != 0 {
+		t.Errorf("locked artist: peer saw %d deletes, want 0", n)
+	}
+}
+
 // TestStaleArtistChecks_UnwiredLookupIsAFailure: no artist lookup is an error (a
 // Failure), never a skip or a pass. Called directly: a scoped run cannot get here.
 func TestStaleArtistChecks_UnwiredLookupIsAFailure(t *testing.T) {
