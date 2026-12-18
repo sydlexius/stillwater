@@ -50,7 +50,7 @@ Before sending anything it refuses (exit 1):
 
 - A push without a passing gate receipt. `<git-dir>/prep-pr-receipt.json` of the worktree holding the branch must be a `gate-receipt/v1` from `gate-runner` with result `pass`, its tree must equal the tree of the branch tip, and that worktree must be clean (untracked files count). Run the gate (`/orchestrate:prep-pr`) to produce one.
 - A branch definitively behind its base (origin's default branch; `--base <name>` names a different one). Refresh with `git merge origin/main`, not a rebase. `--stale-ok` downgrades this to a warning for a fix round on an already-reviewed PR.
-- A silent history rewrite (the push is not a fast-forward of origin's current ref). Pass `--rewrite` to declare it; the script then adds `--force-with-lease` itself. Do not pass `--force` or `--force-with-lease` directly.
+- A silent history rewrite (the push is not a fast-forward of origin's current ref). Pass `--rewrite` to declare it; the script then adds `--force-with-lease` itself if it is missing. Never pass a bare `--force`.
 
 The full push transcript goes to `<git-dir>/safe-push.log` only (`.git/safe-push.log` for the main worktree, `.git/worktrees/<name>/safe-push.log` for a linked worktree), with mode `0600` so it is private to the current user. On failure the script prints a bounded tail of that log (30 lines by default) to stderr. After the push it queries `git ls-remote origin refs/heads/<branch>` and fails if the remote SHA does not match the local branch tip, which catches the silent failures that `cmd | tail` would have swallowed.
 
