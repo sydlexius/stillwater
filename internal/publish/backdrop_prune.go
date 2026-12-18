@@ -184,6 +184,8 @@ type backdropFingerprint struct {
 	index   int
 	content [32]byte
 	phash   uint64
+	width   int
+	height  int
 	area    int64 // width*height
 	size    int   // encoded byte length
 	// localTwin: byte-identical to a fanart file in the artist's local folder.
@@ -208,7 +210,7 @@ func fingerprintBackdrop(index int, data []byte, content [32]byte, localTwins ma
 	}
 	return backdropFingerprint{
 		index: index, content: content, phash: ph,
-		area: int64(w) * int64(h), size: len(data), localTwin: localTwins[content],
+		width: w, height: h, area: int64(w) * int64(h), size: len(data), localTwin: localTwins[content],
 	}, nil
 }
 
@@ -355,10 +357,19 @@ func detectBackdropRedundancy(ctx context.Context, client backdropPruneClient, p
 // hashes (the sha256 of every slot, by index) is kept so the stale tier
 // (#3175) judges the SAME bytes the exact tier did, with no second read; it is
 // nil when total <= 1, where there is nothing to compare and no tail.
+//
+// sizes and fingerprints parallel hashes one-to-one: the byte length and the
+// decoded perceptual inputs of each fetched slot, exposed for the read-only
+// classification (#2882 S2b) so it shows what this scan already computed
+// instead of fetching or decoding a second time. fingerprints skips a slot the
+// decode could not finish (its perceptualErr is set), and both are nil when
+// total <= 1, like hashes. The redundant computation never reads them.
 type backdropScan struct {
 	redundant     []redundantBackdrop
 	total         int
 	hashes        [][32]byte
+	sizes         []int
+	fingerprints  []backdropFingerprint
 	perceptualErr error
 }
 
@@ -379,6 +390,7 @@ func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArti
 		return backdropScan{total: count}, nil
 	}
 	hashes := make([][32]byte, 0, count)
+	sizes := make([]int, 0, count)
 	var fps []backdropFingerprint
 	for i := 0; i < count; i++ {
 		data, _, fErr := client.GetArtistBackdrop(ctx, platformArtistID, i)
@@ -387,6 +399,7 @@ func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArti
 		}
 		content := sha256.Sum256(data)
 		hashes = append(hashes, content)
+		sizes = append(sizes, len(data))
 		if opts.Enabled && perceptualErr == nil {
 			fp, fpErr := fingerprintBackdrop(i, data, content, opts.LocalTwins)
 			if fpErr != nil {
@@ -400,7 +413,7 @@ func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArti
 	if !opts.Enabled || perceptualErr != nil {
 		// perceptualErr is a tier-level refusal carried IN the scan, not a failure
 		// of the scan itself: the exact tier's result above is still good.
-		return backdropScan{redundant: redundant, total: count, hashes: hashes, perceptualErr: perceptualErr}, nil //nolint:nilerr // see above
+		return backdropScan{redundant: redundant, total: count, hashes: hashes, sizes: sizes, fingerprints: fps, perceptualErr: perceptualErr}, nil //nolint:nilerr // see above
 	}
 	claimed := make(map[int]bool, len(redundant))
 	for _, rb := range redundant {
@@ -408,7 +421,7 @@ func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArti
 	}
 	redundant = append(redundant, perceptualRedundantAt(fps, claimed, opts.tolerance())...)
 	sortRedundantDescending(redundant)
-	return backdropScan{redundant: redundant, total: count, hashes: hashes}, nil
+	return backdropScan{redundant: redundant, total: count, hashes: hashes, sizes: sizes, fingerprints: fps}, nil
 }
 
 // connAbsenceTally accumulates, per connection, how many artists carried a
