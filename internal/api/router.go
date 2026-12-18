@@ -359,6 +359,12 @@ type Router struct {
 	// additions. Guarded by discographyFetchMu.
 	discographyFetchInFlight map[string]bool
 	discographyFetchMu       sync.Mutex
+	// fanartRemovals records the local fanart deletions the handlers perform
+	// (#3175 S2c); nil (an unwired router) means a plain unlink. removalBudget
+	// is one batch's total hashing and recording time (zero = the default);
+	// a test shrinks it.
+	fanartRemovals *img.FanartRemovalRecorder
+	removalBudget  time.Duration
 	// reIdentifyWizardStore backs the interactive re-identify review flow.
 	// Sessions are in-memory, TTL-bounded, and never persisted across
 	// restarts; the flow is an interactive user task so lossy restart
@@ -616,6 +622,31 @@ func (r *Router) DrainWebhooks(ctx context.Context) error {
 // the same conflict ledger as the HTTP handlers.
 func (r *Router) ConflictGate() *conflict.Gate {
 	return r.conflictGate
+}
+
+// SetFanartRemovalRecorder wires the recorder that logs the fanart deletions
+// this router's handlers perform (#3175 S2c). Set after construction, before
+// serving, like SetFanartPushLedger on the publisher.
+func (r *Router) SetFanartRemovalRecorder(rec *img.FanartRemovalRecorder) {
+	r.fanartRemovals = rec
+}
+
+// defaultRemovalBudget bounds the recording work of one batch of removals.
+const defaultRemovalBudget = 5 * time.Second
+
+// newRemovalBudget returns a fresh shared recording budget for one batch.
+func (r *Router) newRemovalBudget() *img.RemovalBudget {
+	d := r.removalBudget
+	if d <= 0 {
+		d = defaultRemovalBudget
+	}
+	return img.NewRemovalBudget(d)
+}
+
+// FanartRemovalRecorder returns the wired recorder, or nil. Exposed so the
+// boot wiring can be asserted from cmd tests (#3175 S2c).
+func (r *Router) FanartRemovalRecorder() *img.FanartRemovalRecorder {
+	return r.fanartRemovals
 }
 
 // Handler returns the fully configured HTTP handler with middleware applied.

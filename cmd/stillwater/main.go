@@ -693,6 +693,12 @@ func (a *Application) buildServices() error {
 	// NewRouter creates the gate from the same ConnectionService as the
 	// publisher; doing this after NewRouter avoids a two-phase construction.
 	a.publisher.SetImageWriteGate(a.router.ConflictGate())
+	// #3175 S2c: record the local fanart deletions the API handlers perform,
+	// so the later stale-tail slice can tell them apart from files that
+	// vanished by hand. The recorder was built and wired into the rule
+	// pipeline in wireRuleEngine (which runs before this block); the router
+	// reuses the same instance.
+	a.router.SetFanartRemovalRecorder(a.fanartRemovals)
 	// #3138: the duplicate-images rule's opt-in platform phase. Wired here, not
 	// at construction, because its post-delete cache invalidation lives on the
 	// Router; until this line the phase refuses rather than delete uninvalidated.
@@ -1099,6 +1105,8 @@ func (a *Application) wireRuleEngine(ctx context.Context, logger *slog.Logger) e
 	a.pipeline.SetFanartRemovalRecorder(a.fanartRemovals)
 	a.imageDupFixer.SetFanartRemovalRecorder(a.fanartRemovals)
 	extraneousFixer.SetFanartRemovalRecorder(a.fanartRemovals)
+	// A push repair that writes fanart back clears its removal record.
+	a.publisher.SetFanartRemovalRecorder(a.fanartRemovals)
 	// The library scan clears every removal record whose bytes are local
 	// again (size-first compare, artists without records cost nothing).
 	a.scannerService.SetRemovalLedger(pushledger.New(db))

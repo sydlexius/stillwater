@@ -2270,8 +2270,10 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 
 		var deleted []string
 		var removeFailed bool
+		// ONE shared recording budget for the whole delete-all (#3175 S2c F3).
+		recBudget := r.newRemovalBudget()
 		for _, p := range fanartPaths {
-			if err := r.fileRemover.Remove(p); err == nil {
+			if err := r.fanartRemovals.RemoveFanartRecorded(req.Context(), r.imageDir(a), a.ID, p, r.fileRemover.Remove, recBudget); err == nil {
 				deleted = append(deleted, filepath.Base(p))
 				r.logger.Info("deleted fanart", slog.String("path", p))
 			} else {
@@ -2283,7 +2285,7 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 		}
 		// Also clean up the standard naming config patterns (alternate names)
 		patterns := r.getActiveNamingConfig(req.Context(), imageType)
-		patternDeleted, patternFailed := deleteImageFiles(r.fileRemover, r.imageDir(a), patterns, r.logger)
+		patternDeleted, patternFailed := deleteImageFiles(req.Context(), r.fanartRemovals, a.ID, r.imageDir(a), r.fileRemover, patterns, r.logger, recBudget)
 		deleted = append(deleted, patternDeleted...)
 		if patternFailed {
 			removeFailed = true
@@ -2321,7 +2323,8 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 	img.MarkDeleteIntent(r.imageDir(a), imageType)
 
 	patterns := r.getActiveNamingConfig(req.Context(), imageType)
-	deleted, deleteFailed := deleteImageFiles(r.fileRemover, r.imageDir(a), patterns, r.logger)
+	// Single-slot types are never fanart: nil recorder, nothing recorded.
+	deleted, deleteFailed := deleteImageFiles(req.Context(), nil, a.ID, r.imageDir(a), r.fileRemover, patterns, r.logger, nil)
 
 	// Directory-verifying strict variant: only clear the exists_flag when
 	// dir was confirmed present and every probe inside it returned ENOENT
@@ -2495,10 +2498,20 @@ func truncateWarning(msg string) string {
 // and whether any removal failed. For each pattern, it also probes alternate extensions
 // (.jpg, .jpeg, .png) to catch cases where the saved format differs from the configured name.
 // Patterns are trusted naming conventions. Files that do not exist are not counted as failures.
-func deleteImageFiles(remover FileRemover, dir string, patterns []string, logger *slog.Logger) (deleted []string, failed bool) {
+//
+// A non-nil rec records each successful unlink on the fanart-removal ledger
+// (#3175 S2c); a non-nil budget bounds the batch's total hashing and recording
+// time, after which files are still deleted but not recorded.
+func deleteImageFiles(ctx context.Context, rec *img.FanartRemovalRecorder, artistID, dir string, remover FileRemover, patterns []string, logger *slog.Logger, budget *img.RemovalBudget) (deleted []string, failed bool) {
+	remove := func(p string) error {
+		if rec != nil {
+			return rec.RemoveFanartRecorded(ctx, dir, artistID, p, remover.Remove, budget)
+		}
+		return remover.Remove(p)
+	}
 	for _, pattern := range patterns {
 		p := filepath.Join(dir, pattern)
-		if err := remover.Remove(p); err == nil {
+		if err := remove(p); err == nil {
 			logger.Info("deleted image file", slog.String("path", p))
 			deleted = append(deleted, pattern)
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -2515,7 +2528,7 @@ func deleteImageFiles(remover FileRemover, dir string, patterns []string, logger
 			}
 			alt := base + ext
 			altPath := filepath.Join(dir, alt)
-			if err := remover.Remove(altPath); err == nil {
+			if err := remove(altPath); err == nil {
 				logger.Info("deleted image file (alt ext)", slog.String("path", altPath))
 				deleted = append(deleted, alt)
 			} else if !errors.Is(err, os.ErrNotExist) {
@@ -2847,7 +2860,7 @@ func (r *Router) handleImageRevert(w http.ResponseWriter, req *http.Request) {
 		// that ordering rather than leaving it to this comment.
 		img.MarkDeleteIntent(dir, imageType)
 
-		if rmErr := r.fileRemover.Remove(newest); rmErr != nil {
+		if rmErr := r.fanartRemovals.RemoveFanartRecorded(req.Context(), dir, a.ID, newest, r.fileRemover.Remove, nil); rmErr != nil {
 			r.logger.Error("dropping derived fanart slot", slog.String("artist_id", artistID), slog.String("path", newest), slog.String("error", rmErr.Error()))
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to revert fanart"})
 			return
@@ -2933,6 +2946,10 @@ func imageTypeLabel(imageType string) string {
 // getActiveFanartPrimary returns the primary fanart filename from the active
 // platform profile.
 func (r *Router) getActiveFanartPrimary(ctx context.Context) string {
+	if r.platformService == nil {
+		// #3175 S2c fix F5: an unwired platform service used to nil-panic.
+		return img.PrimaryFileName(img.DefaultFileNames, "fanart")
+	}
 	profile, err := r.platformService.GetActive(ctx)
 	if err != nil || profile == nil {
 		return img.PrimaryFileName(img.DefaultFileNames, "fanart")
@@ -3272,8 +3289,10 @@ func (r *Router) handleFanartBatchDelete(w http.ResponseWriter, req *http.Reques
 	// Delete the selected files
 	var deleted []string
 	var removeFailed bool
+	// ONE shared recording budget for the whole batch (#3175 S2c fix F3).
+	recBudget := r.newRemovalBudget()
 	for idx := range deleteSet {
-		if err := r.fileRemover.Remove(paths[idx]); err == nil {
+		if err := r.fanartRemovals.RemoveFanartRecorded(req.Context(), r.imageDir(a), a.ID, paths[idx], r.fileRemover.Remove, recBudget); err == nil {
 			deleted = append(deleted, filepath.Base(paths[idx]))
 			r.logger.Info("deleted fanart",
 				slog.String("artist_id", artistID),

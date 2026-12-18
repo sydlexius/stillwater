@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sydlexius/stillwater/internal/api/middleware"
@@ -340,13 +342,14 @@ func (r *Router) handleForeignFileDelete(w http.ResponseWriter, req *http.Reques
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "loading foreign-file row"})
 		return
 	}
-	if err := filesystem.RemoveFileSafe(entry.FilePath); err != nil {
+	removeErr := r.removeForeignFile(req.Context(), entry)
+	if removeErr != nil {
 		// If the file is already gone, treat as success and clean up the
 		// ledger row -- the user wanted it gone. RemoveFileSafe wraps the
 		// underlying os error with %w so errors.Is(os.ErrNotExist) catches
 		// both Lstat-derived and Remove-derived "missing" cases.
-		if !errors.Is(err, os.ErrNotExist) {
-			r.logger.Error("foreign-file delete failed", "path", entry.FilePath, "error", err)
+		if !errors.Is(removeErr, os.ErrNotExist) {
+			r.logger.Error("foreign-file delete failed", "path", entry.FilePath, "error", removeErr)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "deleting file"})
 			return
 		}
@@ -359,6 +362,29 @@ func (r *Router) handleForeignFileDelete(w http.ResponseWriter, req *http.Reques
 		r.logger.Error("removing ledger row after successful disk delete", "id", id, "error", err)
 	}
 	r.renderForeignFilesTable(w, req, "rendering foreign-files table after delete failed")
+}
+
+// removeForeignFile deletes one foreign file with RemoveFileSafe. A foreign
+// image of a known artist goes through the shared recorder like every other
+// deliberate fanart removal (#3175 S2c fix F4), with the survivor check run
+// against the ARTIST's folder (not the file's own): its root plus extrafanart/,
+// the only backdrop locations the platforms read, so a copy there suppresses
+// the record. Anything else (not an image, artist not loadable) is a plain
+// safe delete: a missing record is the safe side.
+func (r *Router) removeForeignFile(ctx context.Context, entry foreign.Entry) error {
+	switch strings.ToLower(filepath.Ext(entry.FilePath)) {
+	case ".jpg", ".jpeg", ".png":
+	default:
+		return filesystem.RemoveFileSafe(entry.FilePath)
+	}
+	if r.artistService == nil {
+		return filesystem.RemoveFileSafe(entry.FilePath)
+	}
+	a, err := r.artistService.GetByID(ctx, entry.ArtistID)
+	if err != nil || r.imageDir(a) == "" {
+		return filesystem.RemoveFileSafe(entry.FilePath)
+	}
+	return r.fanartRemovals.RemoveFanartRecorded(ctx, r.imageDir(a), a.ID, entry.FilePath, filesystem.RemoveFileSafe, nil)
 }
 
 // handleForeignFilesDismiss bulk-allowlists every currently-active foreign
