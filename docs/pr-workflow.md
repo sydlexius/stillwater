@@ -36,15 +36,26 @@ git push -u origin "$branch" 2>&1 | tail -30   # AVOID
 
 Without `set -o pipefail`, the pipeline returns `tail`'s exit code (always 0), masking a real `git push` failure -- transient SSH blip, remote ref rejection, hook abort, network drop. The visible output then looks identical to a quiet success, and the next step opens a PR against a branch that never reached the remote.
 
-Use `scripts/safe-push.sh` instead:
+Use the shared `~/.claude/scripts/safe-push.sh` instead (this repository no longer carries its own copy):
 
 ```bash
-bash scripts/safe-push.sh                  # push current branch -u origin
-bash scripts/safe-push.sh "$branch"        # push named branch
-bash scripts/safe-push.sh "$branch" --force-with-lease   # extra flags forwarded
+bash ~/.claude/scripts/safe-push.sh                        # push current branch -u origin
+bash ~/.claude/scripts/safe-push.sh "$branch"              # push named branch
+bash ~/.claude/scripts/safe-push.sh "$branch" --rewrite    # declare an intentional history rewrite
 ```
 
-It writes the full push transcript to `<git-dir>/safe-push.log` (`.git/safe-push.log` for the main worktree, or the worktree-specific `.git/worktrees/<name>/safe-push.log` for linked worktrees), with mode `0600` so the transcript is private to the current user. The wrapper then queries `git ls-remote origin <branch>` after the push returns and exits non-zero with a clear message if the remote SHA does not match the local HEAD. Catches silent failures that `cmd | tail` would have swallowed.
+Never pipe it: its exit code is the verdict, and it prints exactly one `SAFE-PUSH: ...` line on stdout. Exit 0 with `SAFE-PUSH: OK` means origin was re-read and holds the pushed SHA, so do not re-verify. Exit 1 means refused or failed (read stderr), 2 a bad invocation, 3 pushed but unverified (run `git ls-remote origin refs/heads/<branch>` before retrying).
+
+Before sending anything it refuses (exit 1):
+
+- A push without a passing gate receipt. `<git-dir>/prep-pr-receipt.json` of the worktree holding the branch must be a `gate-receipt/v1` from `gate-runner` with result `pass`, its tree must equal the tree of the branch tip, and that worktree must be clean (untracked files count). Run the gate (`/orchestrate:prep-pr`) to produce one.
+- A branch definitively behind its base (the local `origin/HEAD`, normally `origin/main`; `--base <name>` names a different one). Refresh with `git merge origin/main`, not a rebase. `--stale-ok` downgrades this to a warning for a fix round on an already-reviewed PR. If `origin/HEAD` is unset the check reports `freshness: unknown` and does not refuse.
+- A silent history rewrite (origin's current ref is not an ancestor of the local branch tip, for example after a rebase or amend). Pass `--rewrite` to declare it; the script then adds `--force-with-lease` itself if it is missing. Never pass a bare `--force`. If origin is instead AHEAD of the local branch, `--rewrite` does not help: fetch and merge first.
+- An origin it cannot classify: origin unreadable, or origin's tip missing from local history. Run `git fetch origin`, then re-run.
+
+`--ungated` skips only the receipt check, for a deliberate human push with no orchestrate gate; the pre-push hook still runs `scripts/pre-push-gate.sh`. Agents use the gate instead.
+
+The full push transcript goes to `<git-dir>/safe-push.log` only (`.git/safe-push.log` for the main worktree, `.git/worktrees/<name>/safe-push.log` for a linked worktree), with mode `0600` so it is private to the current user. When a push fails, the script prints a bounded tail of that log (30 lines by default) to stderr. After the push it queries `git ls-remote origin refs/heads/<branch>` and fails if the remote SHA does not match the local branch tip, which catches the silent failures that `cmd | tail` would have swallowed.
 
 ## Squash before first push
 
