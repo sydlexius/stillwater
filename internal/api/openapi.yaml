@@ -2181,8 +2181,7 @@ components:
           type: integer
           description: Encoded byte length the server served.
         local_twin:
-          type: boolean
-          nullable: true
+          type: [boolean, "null"]
           description: >
             true when the artist's local folder holds these exact bytes, false
             when it does not, null when that cannot be determined (the
