@@ -322,10 +322,7 @@ standalone pre-PR step; use `dev-restart.sh` and never kill by port; and
   stale or misspelled `-X path=value` does not fail the build, it just leaves the
   version empty. This proves the injection actually landed.
 - `~/.claude/scripts/safe-push.sh` -- run `git push` and verify the remote ref
-  actually moved. Note there are TWO copies: the repo-agnostic one in
-  `~/.claude/scripts/` and a repo copy at `scripts/safe-push.sh` kept in sync
-  with it (documented in `docs/pr-workflow.md`). Either is fine; the repo copy
-  has no project-specific dependency.
+  actually moved. This is the only copy; usage is in `docs/pr-workflow.md`.
 
 ## PR review data (prefer these over raw `gh api`)
 
