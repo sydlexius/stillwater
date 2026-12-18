@@ -367,9 +367,10 @@ func (r *Router) handleForeignFileDelete(w http.ResponseWriter, req *http.Reques
 // removeForeignFile deletes one foreign file with RemoveFileSafe. A foreign
 // image of a known artist goes through the shared recorder like every other
 // deliberate fanart removal (#3175 S2c fix F4), with the survivor check run
-// against the ARTIST's folder (not the file's own) so a copy elsewhere in the
-// artist tree suppresses the record. Anything else (not an image, artist not
-// loadable) is a plain safe delete: a missing record is the safe side.
+// against the ARTIST's folder (not the file's own): its root plus extrafanart/,
+// the only backdrop locations the platforms read, so a copy there suppresses
+// the record. Anything else (not an image, artist not loadable) is a plain
+// safe delete: a missing record is the safe side.
 func (r *Router) removeForeignFile(ctx context.Context, entry foreign.Entry) error {
 	switch strings.ToLower(filepath.Ext(entry.FilePath)) {
 	case ".jpg", ".jpeg", ".png":

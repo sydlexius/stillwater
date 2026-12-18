@@ -254,7 +254,8 @@ func (r *Router) captureFanartFilesForUndo(ctx context.Context, a *artist.Artist
 		names = img.FileNamesForType(img.DefaultFileNames, "fanart")
 	}
 
-	reverts := make([]rule.RevertFunc, 0, len(names))
+	// Each revert takes the ONE recording budget the undo run creates below.
+	reverts := make([]func(context.Context, *img.RemovalBudget) error, 0, len(names))
 	for _, name := range names {
 		path := filepath.Join(a.Path, name)
 		snap, err := rule.CaptureFile(path)
@@ -264,7 +265,7 @@ func (r *Router) captureFanartFilesForUndo(ctx context.Context, a *artist.Artist
 		}
 		if snap.Exists {
 			// Undo writes the captured bytes back: they are local again.
-			reverts = append(reverts, func(ctx context.Context) error {
+			reverts = append(reverts, func(ctx context.Context, _ *img.RemovalBudget) error {
 				if err := rule.FileRevert(snap)(ctx); err != nil {
 					return err
 				}
@@ -276,9 +277,9 @@ func (r *Router) captureFanartFilesForUndo(ctx context.Context, a *artist.Artist
 		// The fix creates this file; undo removes it. Mark the delete intent
 		// first like every deliberate fanart delete (#2712), so a push in
 		// flight cannot write it back. An already-vanished file is a no-op.
-		reverts = append(reverts, func(ctx context.Context) error {
+		reverts = append(reverts, func(ctx context.Context, budget *img.RemovalBudget) error {
 			img.MarkDeleteIntent(a.Path, "fanart")
-			err := r.fanartRemovals.RemoveFanartRecorded(ctx, a.Path, a.ID, path, r.fileRemover.Remove, nil)
+			err := r.fanartRemovals.RemoveFanartRecorded(ctx, a.Path, a.ID, path, r.fileRemover.Remove, budget)
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
@@ -290,8 +291,9 @@ func (r *Router) captureFanartFilesForUndo(ctx context.Context, a *artist.Artist
 	}
 	return &preFixState{revert: func(ctx context.Context) error {
 		var errs []error
+		budget := r.newRemovalBudget() // created when the undo RUNS, shared by every removal
 		for _, fn := range reverts {
-			if err := fn(ctx); err != nil {
+			if err := fn(ctx, budget); err != nil {
 				errs = append(errs, err)
 			}
 		}

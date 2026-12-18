@@ -8,15 +8,17 @@ import (
 	"strings"
 )
 
-// LocalImage is one regular image file in an artist's directory tree.
+// LocalImage is one regular image file in an artist folder's root or extrafanart/.
 type LocalImage struct {
 	Path string
 	Size int64 // of the file itself, following symlinks
 }
 
-// ListLocalImages enumerates every image file an artist's directory tree
-// holds, so a caller deciding whether removed bytes are still local compares
-// against the REAL population instead of only the fanart-named slots
+// ListLocalImages enumerates every image file in an artist folder's root and
+// its extrafanart/ subfolder (the only backdrop locations the platforms read;
+// other subfolders are not listed), so a caller deciding whether removed bytes
+// are still local compares against the REAL population instead of only the
+// fanart-named slots
 // DiscoverFanart matches (#3175 S2c fix F1): every regular .jpg/.jpeg/.png
 // (case-insensitive) directly in dir whatever its name, plus the image files
 // of the extrafanart subfolder Stillwater treats as fanart storage. Hidden

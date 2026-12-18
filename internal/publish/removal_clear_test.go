@@ -58,3 +58,33 @@ func TestReassertLocalImage_FanartClearsRemovalRecord(t *testing.T) {
 		t.Fatalf("cleared = %v, want [%s] (the restored fanart bytes must clear their removal record)", cleared, image.ContentHash(data))
 	}
 }
+
+// TestReassertLocalImage_FailedRestoreDoesNotClearRecord: when the write-back
+// fails the bytes are NOT local, so the removal record must stay. The parent is
+// a dangling symlink: the file reads as missing, but the write cannot create
+// its directory (unlike a plain missing parent, which the write creates).
+func TestReassertLocalImage_FailedRestoreDoesNotClearRecord(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(dir, "blocked")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	victim := filepath.Join(dir, "blocked", "fanart.jpg")
+	led := &removalClearLedger{cleared: map[string][]string{}}
+	rec := image.NewFanartRemovalRecorder(silentLogger())
+	rec.SetLedger(led)
+	p := New(Deps{Logger: silentLogger()})
+	p.SetFanartRemovalRecorder(rec)
+
+	a := &artist.Artist{ID: "a1", Name: "Test Artist", Path: dir}
+	p.reassertLocalImage(context.Background(), a, "fanart", victim, []byte("PEER-HELD-BYTES"),
+		time.Now().Add(-time.Hour), pushScope{dir: dir, at: time.Now()}, []string{"Peer"}, repairAllDamage)
+
+	if _, err := os.Stat(victim); !os.IsNotExist(err) {
+		t.Fatalf("precondition failed: the restore must fail and leave the destination absent (stat err = %v)", err)
+	}
+	led.mu.Lock()
+	defer led.mu.Unlock()
+	if len(led.cleared) != 0 {
+		t.Errorf("cleared = %v, want no clear after a failed restore", led.cleared)
+	}
+}

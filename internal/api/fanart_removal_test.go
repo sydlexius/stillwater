@@ -131,6 +131,7 @@ func TestFanartSlotDelete_RecordsRemovalAndSurvivesRegistryRewrite(t *testing.T)
 	wantHashes(t, led, a.ID, "bytes-A")
 }
 
+// TestFanartBatchDelete_RecordsEachRemovedHash: a batch delete records the hash of every removed slot.
 func TestFanartBatchDelete_RecordsEachRemovedHash(t *testing.T) {
 	r, artistSvc, led := newRemovalTestRouter(t)
 	a, _ := removalArtist(t, r, artistSvc, "bytes-A", "bytes-B", "bytes-C")
@@ -207,6 +208,7 @@ func uploadFanart(t *testing.T, r *Router, a *artist.Artist, data []byte) {
 	}
 }
 
+// TestHandleImageRevert_FanartRecordsDroppedSlot: a revert that drops a fanart slot records the dropped bytes.
 func TestHandleImageRevert_FanartRecordsDroppedSlot(t *testing.T) {
 	r, artistSvc, led := newRemovalTestRouter(t)
 	a, dir := removalArtist(t, r, artistSvc, "bytes-A", "bytes-B")
@@ -302,6 +304,21 @@ func TestUndoFix_RecordsRemovalOfFixCreatedFanart(t *testing.T) {
 	}
 	assertDeleteIntentSince(t, dir, "fanart", before, "fanart undo delete")
 	wantHashes(t, led, a.ID, "fix-created")
+}
+
+// TestUndoFix_RunsUnderOneRecordingBudget: the undo run creates a recording
+// budget (it is not nil); an exhausted one still deletes but records nothing.
+func TestUndoFix_RunsUnderOneRecordingBudget(t *testing.T) {
+	r, artistSvc, led := newRemovalTestRouter(t)
+	r.removalBudget = time.Nanosecond
+	a, dir := tempArtist(t, artistSvc, "Undo Budget Artist")
+
+	path, _ := runFanartUndo(t, r, a, dir, "", "fix-created")
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the delete must still happen under a spent budget (stat err = %v)", err)
+	}
+	wantHashes(t, led, a.ID)
 }
 
 // TestUndoFix_RestoreOfFixModifiedFanartClearsRecord is the F2c undo leg:
