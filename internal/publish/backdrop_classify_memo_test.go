@@ -98,3 +98,49 @@ func TestBackdropClassifyMemo_InvalidateArtist(t *testing.T) {
 		t.Fatal("stored a result that raced a local change")
 	}
 }
+
+// TestBackdropClassifyMemo_DisplacedFlightIsDirtied: a second pass for the same
+// artist displaces the first in the flight map, so a write landing afterwards
+// must still refuse the first pass's result.
+func TestBackdropClassifyMemo_DisplacedFlightIsDirtied(t *testing.T) {
+	at := time.Unix(1000, 0)
+	m := newBackdropClassifyMemo()
+	target := backdropTargetKey("c1", "p1")
+	a := m.begin("a1", []string{target})
+	b := m.begin("a1", []string{target}) // displaces a
+	m.invalidateTarget("c1", "p1")
+
+	if m.finish("a1", a, &BackdropSourcesResult{}, at) {
+		t.Fatal("a displaced flight stored a result that raced a write")
+	}
+	if _, ok := m.get("a1", at); ok {
+		t.Fatal("the displaced flight's result is in the memo")
+	}
+	if m.finish("a1", b, &BackdropSourcesResult{}, at) {
+		t.Fatal("the current flight stored a result that raced a write")
+	}
+	if len(m.inflight) != 0 {
+		t.Fatal("a flight was left open")
+	}
+}
+
+// TestBackdropClassifyMemo_ErrorResultIsNotStored: a result carrying an error
+// connection is answered but never memoized, even from a clean flight.
+func TestBackdropClassifyMemo_ErrorResultIsNotStored(t *testing.T) {
+	at := time.Unix(1000, 0)
+	m := newBackdropClassifyMemo()
+	bad := &BackdropSourcesResult{Connections: []BackdropSourceConnection{
+		{State: ClassifyStateDetermined}, {State: ClassifyStateError},
+	}}
+	if m.finish("a1", m.begin("a1", []string{"t1"}), bad, at) {
+		t.Fatal("stored a result with an error connection")
+	}
+	if _, ok := m.get("a1", at); ok {
+		t.Fatal("an error result was served from the memo")
+	}
+	// Precondition: the same clean flight stores a result without the error.
+	good := &BackdropSourcesResult{Connections: []BackdropSourceConnection{{State: ClassifyStateDetermined}}}
+	if !m.finish("a1", m.begin("a1", []string{"t1"}), good, at) {
+		t.Fatal("precondition failed: a clean result was not stored")
+	}
+}

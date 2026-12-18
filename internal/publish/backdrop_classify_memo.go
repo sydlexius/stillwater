@@ -172,12 +172,19 @@ func (m *backdropClassifyMemo) begin(artistID string, targets []string) *backdro
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if prev, ok := m.inflight[artistID]; ok {
+		// The new flight displaces prev in the map, so a later write would
+		// dirty only the new one. Dirty prev now: its result can never be
+		// proven free of a write it can no longer see.
+		prev.dirty = true
+	}
 	m.inflight[artistID] = f
 	return f
 }
 
 // finish closes the flight and stores result unless the pass raced a write
-// (dirty), result is nil (an error: never memoized), or the memo is full. It is
+// (dirty, including a flight a later begin displaced), result is nil or
+// carries an error connection (never memoized), or the memo is full. It is
 // ALWAYS called to close a begin, store or not, so a flight cannot linger. It
 // reports whether the entry was stored.
 func (m *backdropClassifyMemo) finish(artistID string, f *backdropClassifyFlight, result *BackdropSourcesResult, now time.Time) bool {
@@ -186,7 +193,7 @@ func (m *backdropClassifyMemo) finish(artistID string, f *backdropClassifyFlight
 	if m.inflight[artistID] == f {
 		delete(m.inflight, artistID)
 	}
-	if result == nil || f.dirty {
+	if result == nil || result.HasError() || f.dirty {
 		return false
 	}
 	if _, exists := m.entries[artistID]; !exists && len(m.entries) >= classifyMemoMaxEntries {
