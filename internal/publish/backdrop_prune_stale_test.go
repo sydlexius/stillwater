@@ -139,6 +139,32 @@ func TestScanBackdrops_KeepsHashes(t *testing.T) {
 	}
 }
 
+// TestScanBackdrops_KeepsSizesAndFingerprints: the scan also hands back each
+// slot's byte length and decoded fingerprint (width, height), so the read-only
+// classification (#2882 S2b) shows what the scan computed instead of fetching
+// again. An exact-only scan keeps the sizes but decodes nothing.
+func TestScanBackdrops_KeepsSizesAndFingerprints(t *testing.T) {
+	small, big := fieldJPEG(t, 7, 1), fieldJPEG(t, 99, 2)
+	fake := &fakeBackdropClient{backdrops: [][]byte{small, big}, failAt: -1, failDeleteAt: -1}
+	wantSizes := []int{len(small), len(big)}
+
+	scan, err := scanBackdrops(context.Background(), fake, "p1", perceptualPruneOpts{Enabled: true})
+	if err != nil || !reflect.DeepEqual(scan.sizes, wantSizes) || len(scan.fingerprints) != 2 {
+		t.Fatalf("perceptual scan %+v err %v, want sizes %v and 2 fingerprints", scan, err, wantSizes)
+	}
+	for i, wantSide := range []int{64, 128} {
+		fp := scan.fingerprints[i]
+		if fp.index != i || fp.width != wantSide || fp.height != wantSide || fp.size != wantSizes[i] {
+			t.Errorf("fingerprint %d = %+v, want index %d and a %dx%d image of %d bytes", i, fp, i, wantSide, wantSide, wantSizes[i])
+		}
+	}
+
+	exact, err := scanBackdrops(context.Background(), fake, "p1", perceptualPruneOpts{})
+	if err != nil || !reflect.DeepEqual(exact.sizes, wantSizes) || exact.fingerprints != nil {
+		t.Errorf("exact-only scan %+v err %v, want sizes %v and no fingerprints", exact, err, wantSizes)
+	}
+}
+
 // TestScopeValidate_StaleTailNeedsDryRun: the refusal is the scope's own, so
 // every caller gets it.
 func TestScopeValidate_StaleTailNeedsDryRun(t *testing.T) {
