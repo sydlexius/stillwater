@@ -84,7 +84,8 @@ type PlatformDupSweep struct {
 // cache as the publisher's backdrop-write observer: before it runs, no write
 // is observed. From then on every backdrop write that takes the per-target
 // lock (rule fix, API prune, sync, push, image delete, phash repair) drops
-// that artist's entry. One writer is still outside the lock: the generic
+// that artist's entry and classification memo (#2882). One writer is still
+// outside the lock: the generic
 // imagebridge uploader, (*Bridge).UploadArtistImage, called today with "logo"
 // only. If it is ever used for fanart, that write will not invalidate.
 //
@@ -113,7 +114,10 @@ func NewPlatformDupSweep(p *Publisher, policy PlatformDupSweepPolicy, cfg Platfo
 		p: p, policy: policy, cfg: cfg, cache: newPlatformDupCache(), now: time.Now,
 		logger: logging.WithComponent(logger, "platform-dup-sweep"),
 	}
-	observer := s.cache.invalidateTarget
+	observer := func(connectionID, platformArtistID string) {
+		s.cache.invalidateTarget(connectionID, platformArtistID)
+		p.classifyMemo.invalidateTarget(connectionID, platformArtistID)
+	}
 	p.backdropWriteObserver.Store(&observer)
 	return s
 }

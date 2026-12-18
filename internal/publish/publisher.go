@@ -29,6 +29,7 @@ import (
 	"github.com/sydlexius/stillwater/internal/library"
 	"github.com/sydlexius/stillwater/internal/nfo"
 	"github.com/sydlexius/stillwater/internal/platform"
+	"golang.org/x/sync/singleflight"
 )
 
 // pushOpLockToggle is the operation slug emitted on connection.push_failed
@@ -318,6 +319,12 @@ type Publisher struct {
 	// backdropWriteObserver, when set, is told about every write-intent lock
 	// of a backdrop target. See lockPhashTarget.
 	backdropWriteObserver atomic.Pointer[func(connectionID, platformArtistID string)]
+
+	// classifyMemo is the display-only memo behind ClassifyPlatformBackdrops
+	// (#2882 S2b); NewPlatformDupSweep wires its write invalidation.
+	classifyMemo *backdropClassifyMemo
+	// classifySF shares one classification pass per artist among callers.
+	classifySF singleflight.Group
 }
 
 // Narrow interfaces keep the publish package decoupled from concrete types.
@@ -430,6 +437,7 @@ func New(d Deps) *Publisher {
 		logger:             d.Logger,
 		notifier:           d.Notifier,
 		imageWriteGate:     d.ImageWriteGate,
+		classifyMemo:       newBackdropClassifyMemo(),
 	}
 }
 

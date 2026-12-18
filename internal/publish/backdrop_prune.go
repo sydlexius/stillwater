@@ -306,6 +306,12 @@ type perceptualPruneOpts struct {
 	// Tolerance: same picture when Similarity >= it. Zero means the default;
 	// PrunePlatformBackdropsForArtist validates any other value.
 	Tolerance float64
+	// CollectMetadata makes scanBackdrops fingerprint every decodable slot even
+	// when Enabled is false, and keep going past one it cannot decode. It is for
+	// the read-only display (#2882) and never changes a verdict: redundant is
+	// computed exactly as before, and perceptualErr is only set when Enabled.
+	// The prune never sets it.
+	CollectMetadata bool
 }
 
 func (o perceptualPruneOpts) tolerance() float64 {
@@ -400,10 +406,12 @@ func scanBackdrops(ctx context.Context, client backdropPruneClient, platformArti
 		content := sha256.Sum256(data)
 		hashes = append(hashes, content)
 		sizes = append(sizes, len(data))
-		if opts.Enabled && perceptualErr == nil {
+		if (opts.Enabled && perceptualErr == nil) || opts.CollectMetadata {
 			fp, fpErr := fingerprintBackdrop(i, data, content, opts.LocalTwins)
 			if fpErr != nil {
-				perceptualErr = fmt.Errorf("perceptual tier skipped: backdrop %d could not be decoded: %w", i, fpErr)
+				if opts.Enabled && perceptualErr == nil {
+					perceptualErr = fmt.Errorf("perceptual tier skipped: backdrop %d could not be decoded: %w", i, fpErr)
+				}
 				continue
 			}
 			fps = append(fps, fp)
