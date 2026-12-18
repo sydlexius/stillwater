@@ -297,7 +297,8 @@ const classifyLockPoll = 10 * time.Millisecond
 // blocking form does, and no writer's locking changes), acquired by polling
 // TryLock so ctx can end the wait. A sync.Mutex cannot be waited on with a
 // ctx. The poll is not FIFO-fair against writers parked in Lock, which is fine
-// for a display-only reader. On expiry it returns ctx.Err() and holds nothing.
+// for a display-only reader. A lock won after ctx ended is released and ctx.Err()
+// returned; on any error it holds nothing.
 func (p *Publisher) lockPhashTargetQuietCtx(ctx context.Context, connectionID, platformArtistID string) (func(), error) {
 	m, _ := p.phashTargetLocks.LoadOrStore(backdropTargetKey(connectionID, platformArtistID), &sync.Mutex{})
 	mu := m.(*sync.Mutex)
@@ -309,6 +310,13 @@ func (p *Publisher) lockPhashTargetQuietCtx(ctx context.Context, connectionID, p
 			return nil, ctx.Err()
 		case <-tick.C:
 		}
+	}
+	// A ready ticker can win the select against a ready deadline, and a free
+	// mutex succeeds at once: either way the lock was taken after expiry, so
+	// give it back rather than start a scan past the deadline.
+	if err := ctx.Err(); err != nil {
+		mu.Unlock()
+		return nil, err
 	}
 	return mu.Unlock, nil
 }

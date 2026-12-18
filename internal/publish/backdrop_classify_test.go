@@ -543,6 +543,29 @@ func TestClassifyPlatformBackdrops_MetadataForEveryReadableSlot(t *testing.T) {
 	}
 }
 
+// TestLockPhashTargetQuietCtx_ExpiredContextTakesNoLock: an expired ctx must
+// fail even when the target is free (TryLock succeeds at once), and the lock
+// must be left free for the next writer.
+func TestLockPhashTargetQuietCtx_ExpiredContextTakesNoLock(t *testing.T) {
+	p := classifyPublisherFake(t, &fakeBackdropClient{failAt: -1, failDeleteAt: -1}, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	unlock, err := p.lockPhashTargetQuietCtx(ctx, "c-emby", "p1")
+	if !errors.Is(err, context.Canceled) || unlock != nil {
+		t.Fatalf("lock on an expired ctx = (unlock set: %v, %v); want the ctx error and no lock", unlock != nil, err)
+	}
+	got := make(chan struct{})
+	go func() {
+		p.lockPhashTargetQuiet("c-emby", "p1")()
+		close(got)
+	}()
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the lock was left held after the ctx error")
+	}
+}
+
 // TestClassifyPlatformBackdrops_UnknownArtistAndNoConnections: unknown artist is
 // ErrNotFound (the 404); no mapping is an empty, non-nil list.
 func TestClassifyPlatformBackdrops_UnknownArtistAndNoConnections(t *testing.T) {
