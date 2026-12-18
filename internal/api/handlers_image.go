@@ -242,9 +242,6 @@ func (r *Router) finalizeImageSave(ctx context.Context, w http.ResponseWriter, a
 	if opts.publishOrder == publishBeforeRuleEval {
 		publish()
 	}
-	if imageType == "fanart" {
-		r.invalidateBackdropSources(a.ID)
-	}
 	r.InvalidateHealthCache()
 	// Re-evaluate rules after a successful image write so image-related
 	// violations (missing thumbnail, fanart count, etc.) auto-clear in auto
@@ -377,6 +374,12 @@ func (r *Router) handleImageUpload(w http.ResponseWriter, req *http.Request) {
 				return
 			}
 		}
+	}
+
+	if imageType == "fanart" {
+		// Every fanart write below (append, slot, overwrite) can leave the folder
+		// changed even when it then fails, so drop the memo on every exit.
+		defer r.invalidateBackdropSources(a.ID)
 	}
 
 	// User uploads always get "user" source provenance.
@@ -668,6 +671,11 @@ func (r *Router) handleImageFetch(w http.ResponseWriter, req *http.Request) {
 	if status, msg := validateImageFetchInput(req.Context(), imageURL, imageType); msg != "" {
 		writeJSON(w, status, map[string]string{"error": msg})
 		return
+	}
+
+	if imageType == "fanart" {
+		// Covers the append and the explicit-slot branches, on every exit.
+		defer r.invalidateBackdropSources(a.ID)
 	}
 
 	// #2281 QOL #48: an explicit fanart slot must already exist (no gaps) --
@@ -1197,6 +1205,10 @@ func (r *Router) handleImageCrop(w http.ResponseWriter, req *http.Request) {
 	if !validImageTypes[body.Type] {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid image type"})
 		return
+	}
+	if body.Type == "fanart" {
+		// Covers the append and the explicit-slot branches, on every exit.
+		defer r.invalidateBackdropSources(a.ID)
 	}
 	if body.ImageData == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "image_data is required"})
@@ -2270,6 +2282,7 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 		// the unlink leaves a window where the file is gone and the intent is
 		// invisible, which is the original bug merely narrowed.
 		img.MarkDeleteIntent(r.imageDir(a), imageType)
+		defer r.invalidateBackdropSources(a.ID) // a partial delete still changed the folder
 
 		var deleted []string
 		var removeFailed bool
@@ -2294,7 +2307,6 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 			removeFailed = true
 		}
 		r.updateArtistFanartCount(req.Context(), a)
-		r.invalidateBackdropSources(a.ID)
 		if r.eventBus != nil {
 			r.eventBus.Publish(event.Event{
 				Type: event.ArtistUpdated,
@@ -2863,6 +2875,7 @@ func (r *Router) handleImageRevert(w http.ResponseWriter, req *http.Request) {
 		// false for it. TestHandleImageRevert_OwnPushIsNotSelfSuppressed pins
 		// that ordering rather than leaving it to this comment.
 		img.MarkDeleteIntent(dir, imageType)
+		defer r.invalidateBackdropSources(a.ID) // a failed drop may still have changed the folder
 
 		if rmErr := r.fanartRemovals.RemoveFanartRecorded(req.Context(), dir, a.ID, newest, r.fileRemover.Remove, nil); rmErr != nil {
 			r.logger.Error("dropping derived fanart slot", slog.String("artist_id", artistID), slog.String("path", newest), slog.String("error", rmErr.Error()))
@@ -2907,9 +2920,6 @@ func (r *Router) handleImageRevert(w http.ResponseWriter, req *http.Request) {
 // matching every other write path (#1837).
 func (r *Router) revertSideEffects(ctx context.Context, a *artist.Artist, imageType string) []string {
 	r.enforceCacheLimitIfNeeded(ctx, a)
-	if imageType == "fanart" {
-		r.invalidateBackdropSources(a.ID)
-	}
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{Type: event.ArtistUpdated, Data: map[string]any{"artist_id": a.ID}})
 	}
@@ -3292,6 +3302,7 @@ func (r *Router) handleFanartBatchDelete(w http.ResponseWriter, req *http.Reques
 	// why a per-slot marker would let the repair resurrect a deleted backdrop
 	// under a shifted filename.
 	img.MarkDeleteIntent(r.imageDir(a), "fanart")
+	defer r.invalidateBackdropSources(a.ID) // a partial delete still changed the folder
 
 	// Delete the selected files
 	var deleted []string
@@ -3342,7 +3353,6 @@ func (r *Router) handleFanartBatchDelete(w http.ResponseWriter, req *http.Reques
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
-	r.invalidateBackdropSources(a.ID)
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{
 			Type: event.ArtistUpdated,
@@ -3439,6 +3449,7 @@ func (r *Router) handleFanartBatchFetch(w http.ResponseWriter, req *http.Request
 	// every URL. Hoisting it here is what makes the once-per-scope contract
 	// (design-2540.md section 4) hold on the batch path.
 	collisionScope := r.newImageWriteScope(a)
+	defer r.invalidateBackdropSources(a.ID) // any image of the batch may have landed
 
 	var allSaved []string
 	var errMsgs []string
@@ -3471,7 +3482,6 @@ func (r *Router) handleFanartBatchFetch(w http.ResponseWriter, req *http.Request
 		r.enforceCacheLimitIfNeeded(req.Context(), a)
 	}
 	r.updateArtistFanartCount(req.Context(), a)
-	r.invalidateBackdropSources(a.ID)
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{
 			Type: event.ArtistUpdated,

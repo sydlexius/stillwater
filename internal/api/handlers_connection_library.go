@@ -1237,6 +1237,10 @@ func (p *platformImagePipeline) downloadBackdrops(ctx context.Context, backdropT
 		}
 	}
 
+	// Each download below, and the compaction after it, can change the folder
+	// even when the import then stops early: drop the memo on every exit.
+	defer r.invalidateBackdropSources(a.ID)
+
 	downloaded := 0
 	duplicates := 0
 	anyExisted := false
@@ -1281,7 +1285,6 @@ func (p *platformImagePipeline) downloadBackdrops(ctx context.Context, backdropT
 		r.compactFanartIfNeeded(ctx, a.ID, p.dir, primary, kodi)
 		r.updateArtistImageFlag(ctx, a, "fanart")
 		r.updateArtistFanartCount(ctx, a)
-		r.invalidateBackdropSources(a.ID)
 		// Any run that reached here may have renumbered (RenumberFanart clears
 		// every fanart hash), not only one that downloaded, so hash on all of them.
 		if a.Path == "" {

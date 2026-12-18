@@ -1112,6 +1112,11 @@ func (r *Router) runRulesAfterRefresh(ctx context.Context, a *artist.Artist) {
 		return
 	}
 
+	// The fixers this runs (backdrop sequencing, duplicate removal) can
+	// renumber or delete fanart after ANY save or refresh, so the
+	// backdrop-sources memo is dropped on every exit, error or not.
+	defer r.invalidateBackdropSources(a.ID)
+
 	// Detach from the request-scoped context so client disconnects do not
 	// cancel the rule evaluation, then apply a hard deadline to prevent
 	// unbounded execution. This matches the pattern used elsewhere in this

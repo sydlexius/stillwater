@@ -17,6 +17,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/sydlexius/stillwater/internal/artist"
@@ -87,17 +88,21 @@ func (r *Router) invalidateBackdropSources(artistID string) {
 	}
 }
 
-// invalidateBackdropSourcesForViolation does the same for the fix and undo
-// handlers, which know the violation id but not the artist.
-func (r *Router) invalidateBackdropSourcesForViolation(ctx context.Context, violationID string) {
-	if r.publisher == nil || r.ruleService == nil {
-		return
+// violationArtistID resolves the artist a violation belongs to, for the fix and
+// undo handlers (which know only the violation id). Call it BEFORE the
+// mutation, so the invalidation after it needs no second lookup that could
+// fail. "" means unresolvable; the caller then has nothing to invalidate.
+func (r *Router) violationArtistID(ctx context.Context, violationID string) string {
+	if r.ruleService == nil {
+		return ""
 	}
 	rv, err := r.ruleService.GetViolationByID(ctx, violationID)
 	if err != nil || rv == nil {
-		return
+		r.logger.Warn("resolving violation artist; backdrop-sources memo will not be invalidated for this change",
+			slog.String("violation_id", violationID))
+		return ""
 	}
-	r.publisher.InvalidateBackdropSources(rv.ArtistID)
+	return rv.ArtistID
 }
 
 // parseBackdropSourcesRefresh reads the optional refresh query parameter.
@@ -106,7 +111,14 @@ func (r *Router) invalidateBackdropSourcesForViolation(ctx context.Context, viol
 // silently become "use the memo": the operator asked for something the
 // endpoint does not speak, so it is refused rather than guessed at.
 func parseBackdropSourcesRefresh(w http.ResponseWriter, req *http.Request) (bool, bool) {
-	raw, present := req.URL.Query()["refresh"]
+	// Parse RawQuery directly: URL.Query() silently drops a malformed pair
+	// (refresh=%ZZ), which would read as "absent" and serve the memo.
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "refresh must be 1 or omitted", http.StatusBadRequest)
+		return false, false
+	}
+	raw, present := query["refresh"]
 	if !present {
 		return false, true
 	}

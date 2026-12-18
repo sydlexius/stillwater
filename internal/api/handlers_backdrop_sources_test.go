@@ -123,7 +123,9 @@ func TestBackdropSources_BadRefreshIs400(t *testing.T) {
 	if w := g.get(adminContext(), a.ID, "?refresh=1"); w.Code != http.StatusOK {
 		t.Fatalf("refresh=1 status = %d, want 200; body: %s", w.Code, w.Body.String())
 	}
-	for _, q := range []string{"?refresh=0", "?refresh=true", "?refresh=", "?refresh=2", "?refresh=1&refresh=1"} {
+	// %ZZ is a malformed escape: URL.Query() would drop the pair and the request
+	// would read as "no refresh" (a 200 from the memo).
+	for _, q := range []string{"?refresh=0", "?refresh=true", "?refresh=", "?refresh=2", "?refresh=1&refresh=1", "?refresh=%ZZ", "?refresh=1&x=%ZZ"} {
 		if w := g.get(adminContext(), a.ID, q); w.Code != http.StatusBadRequest {
 			t.Errorf("%s status = %d, want 400", q, w.Code)
 		}
@@ -229,12 +231,16 @@ func TestBackdropSources_StalledServerHitsTheDeadline(t *testing.T) {
 	}
 }
 
-// TestBackdropSources_LocalFanartDeleteDropsTheMemo: deleting fanart through
-// the web handler bypasses the platform write seam, so the handler must drop
-// the artist's memo itself; otherwise the panel keeps showing the deleted
-// file's "local twin" for up to ten minutes (#2882 S2b).
-func TestBackdropSources_LocalFanartDeleteDropsTheMemo(t *testing.T) {
-	t.Parallel()
+// memoRig is a rig whose artist is mapped to a real Emby peer, so the peer's
+// read count shows whether a request was served from the memo.
+type memoRig struct {
+	*backdropSourcesRig
+	peer   *publishtest.Peer
+	artist *artist.Artist
+}
+
+func newMemoRig(t *testing.T) *memoRig {
+	t.Helper()
 	peer := publishtest.NewPeer(connection.TypeEmby, nil)
 	srv := httptest.NewServer(peer)
 	t.Cleanup(srv.Close)
@@ -250,31 +256,113 @@ func TestBackdropSources_LocalFanartDeleteDropsTheMemo(t *testing.T) {
 	if err := g.artist.SetPlatformID(context.Background(), a.ID, conn.ID, "p1"); err != nil {
 		t.Fatalf("mapping artist: %v", err)
 	}
+	return &memoRig{backdropSourcesRig: g, peer: peer, artist: a}
+}
 
+// assertDropsTheMemo fills the memo, runs act (a local fanart change, which may
+// fail), and requires the next request to read the server again.
+func (m *memoRig) assertDropsTheMemo(t *testing.T, act func()) {
+	t.Helper()
 	for i := 0; i < 2; i++ {
-		if w := g.get(adminContext(), a.ID, ""); w.Code != http.StatusOK {
+		if w := m.get(adminContext(), m.artist.ID, ""); w.Code != http.StatusOK {
 			t.Fatalf("request %d status = %d, want 200; body: %s", i, w.Code, w.Body.String())
 		}
 	}
 	// Precondition: the second request was a memo hit, so a later server read
 	// proves the memo was dropped rather than never filled.
-	if got := peer.RequestCount(http.MethodGet); got != 1 {
+	if got := m.peer.RequestCount(http.MethodGet); got != 1 {
 		t.Fatalf("server reads after two requests = %d, want 1 (memo hit)", got)
 	}
+	act()
+	if w := m.get(adminContext(), m.artist.ID, ""); w.Code != http.StatusOK {
+		t.Fatalf("status after the change = %d, want 200", w.Code)
+	}
+	if got := m.peer.RequestCount(http.MethodGet); got != 2 {
+		t.Errorf("server reads after the change = %d, want 2 (memo dropped)", got)
+	}
+}
 
-	req := httptest.NewRequestWithContext(adminContext(), http.MethodDelete, "/api/v1/artists/"+a.ID+"/images/fanart", nil)
-	req.SetPathValue("id", a.ID)
-	req.SetPathValue("type", "fanart")
-	w := httptest.NewRecorder()
-	g.router.handleDeleteImage(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("delete status = %d, want 200; body: %s", w.Code, w.Body.String())
-	}
+// TestBackdropSources_LocalFanartDeleteDropsTheMemo: deleting fanart through
+// the web handler bypasses the platform write seam, so the handler must drop
+// the artist's memo itself; otherwise the panel keeps showing the deleted
+// file's "local twin" for up to ten minutes (#2882 S2b).
+func TestBackdropSources_LocalFanartDeleteDropsTheMemo(t *testing.T) {
+	t.Parallel()
+	m := newMemoRig(t)
+	m.assertDropsTheMemo(t, func() {
+		req := httptest.NewRequestWithContext(adminContext(), http.MethodDelete, "/api/v1/artists/"+m.artist.ID+"/images/fanart", nil)
+		req.SetPathValue("id", m.artist.ID)
+		req.SetPathValue("type", "fanart")
+		w := httptest.NewRecorder()
+		m.router.handleDeleteImage(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("delete status = %d, want 200; body: %s", w.Code, w.Body.String())
+		}
+	})
+}
 
-	if w := g.get(adminContext(), a.ID, ""); w.Code != http.StatusOK {
-		t.Fatalf("status after delete = %d, want 200", w.Code)
+// TestBackdropSources_FailedUndoStillDropsTheMemo: an undo whose revert fails
+// half-way has still changed the folder, so the memo must drop on the error
+// path too, and the artist must be resolved before the revert (the violation
+// is looked up while it is certain to exist).
+func TestBackdropSources_FailedUndoStillDropsTheMemo(t *testing.T) {
+	t.Parallel()
+	m := newMemoRig(t)
+	v := &rule.RuleViolation{
+		RuleID: rule.RuleFanartExists, ArtistID: m.artist.ID, ArtistName: m.artist.Name,
+		Severity: "error", Message: "missing fanart", Fixable: true, Status: rule.ViolationStatusResolved,
 	}
-	if got := peer.RequestCount(http.MethodGet); got != 2 {
-		t.Errorf("server reads after a local fanart delete = %d, want 2 (memo dropped)", got)
+	if err := m.router.ruleService.UpsertViolation(context.Background(), v); err != nil {
+		t.Fatalf("seeding violation: %v", err)
 	}
+	m.assertDropsTheMemo(t, func() {
+		undoID := m.router.undoStore.Register(v.ID, func(context.Context) error {
+			return errors.New("one file restored, another failed")
+		})
+		req := httptest.NewRequestWithContext(adminContext(), http.MethodPost, "/api/v1/fix-undo/"+undoID, nil)
+		req.SetPathValue("undoId", undoID)
+		w := httptest.NewRecorder()
+		m.router.handleUndoFix(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("undo status = %d, want 500 (the revert failed); body: %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+// TestBackdropSources_FailedFixStillDropsTheMemo: a fix that errors may have
+// written part of what it meant to, so the memo drops on that path too.
+func TestBackdropSources_FailedFixStillDropsTheMemo(t *testing.T) {
+	t.Parallel()
+	m := newMemoRig(t)
+	v := &rule.RuleViolation{
+		RuleID: rule.RuleFanartExists, ArtistID: m.artist.ID, ArtistName: m.artist.Name,
+		Severity: "error", Message: "missing fanart", Fixable: true, Status: rule.ViolationStatusOpen,
+	}
+	if err := m.router.ruleService.UpsertViolation(context.Background(), v); err != nil {
+		t.Fatalf("seeding violation: %v", err)
+	}
+	m.router.pipeline = &stubPipeline{fixViolationFn: func(context.Context, string) (*rule.FixResult, error) {
+		return nil, errors.New("fixer failed after writing")
+	}}
+	m.assertDropsTheMemo(t, func() {
+		req := httptest.NewRequestWithContext(adminContext(), http.MethodPost, "/api/v1/notifications/"+v.ID+"/fix", nil)
+		req.SetPathValue("id", v.ID)
+		w := httptest.NewRecorder()
+		m.router.handleFixViolation(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("fix status = %d, want 500; body: %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+// TestBackdropSources_RulePassDropsTheMemoEvenWhenItFails: the rule fixers can
+// renumber or delete fanart after any save or refresh, and a failing pass may
+// have fixed some of it before failing.
+func TestBackdropSources_RulePassDropsTheMemoEvenWhenItFails(t *testing.T) {
+	t.Parallel()
+	m := newMemoRig(t)
+	m.router.pipeline = &stubPipeline{runForArtistFn: func(context.Context, *artist.Artist) (*rule.RunResult, error) {
+		return nil, errors.New("a fixer failed after renumbering")
+	}}
+	m.assertDropsTheMemo(t, func() { m.router.runRulesAfterRefresh(context.Background(), m.artist) })
 }

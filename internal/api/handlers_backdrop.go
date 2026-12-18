@@ -485,6 +485,9 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 	// because the bytes come FROM the connected platform -- which is where the
 	// pollution this seam exists to catch actually lives. It writes the CONVERTED
 	// bytes, so those are what the verdict hashes.
+	// A save that fails mid-way can still have touched the folder (its
+	// rollback is best-effort), so invalidate on every exit from here on.
+	defer r.invalidateBackdropSources(a.ID)
 	_, saveErr := r.saveFanartSlotChecked(req.Context(), r.newImageWriteScope(a), dir, []string{targetName}, converted, assignMeta)
 	if saveErr != nil {
 		r.logger.Error("saving backdrop to slot",
@@ -497,7 +500,6 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 	r.enforceCacheLimitIfNeeded(req.Context(), a)
 
 	r.updateArtistFanartCount(req.Context(), a)
-	r.invalidateBackdropSources(a.ID)
 
 	// Sync all fanart to connected platforms.
 	syncCtx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
@@ -586,6 +588,9 @@ func (r *Router) handleFanartSlotDelete(w http.ResponseWriter, req *http.Request
 	// later than the marker and DeleteIntentAfter's "recorded at or after snapAt"
 	// test is false for it.
 	img.MarkDeleteIntent(r.imageDir(a), "fanart")
+	// A failed delete or renumber can still have changed the folder: drop the
+	// backdrop-sources memo on every exit from here on.
+	defer r.invalidateBackdropSources(a.ID)
 
 	deleted := filepath.Base(paths[slot])
 	// The removal recorder hashes the file before unlinking it and records the
@@ -631,7 +636,6 @@ func (r *Router) handleFanartSlotDelete(w http.ResponseWriter, req *http.Request
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
-	r.invalidateBackdropSources(a.ID)
 
 	// Only sync to platforms if renumbering succeeded -- pushing misindexed
 	// fanart would corrupt platform galleries too.
@@ -753,6 +757,9 @@ func (r *Router) handleFanartReorder(w http.ResponseWriter, req *http.Request) {
 	)
 	invalidateSlotFacts := func() {
 		invalidateOnce.Do(func() {
+			// The files moved (or a rollback may have left them half-moved):
+			// the backdrop-sources memo describes the old folder either way.
+			r.invalidateBackdropSources(a.ID)
 			if hashErr := r.invalidateFanartHashes(req.Context(), a.ID); hashErr != nil {
 				invalidateWarning = "stored image fingerprints could not be refreshed; duplicate detection may be inaccurate until the next scan"
 			}
@@ -871,7 +878,6 @@ func (r *Router) handleFanartReorder(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
-	r.invalidateBackdropSources(a.ID)
 
 	// Sync reordered fanart to connected platforms.
 	syncCtx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
