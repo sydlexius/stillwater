@@ -46,6 +46,12 @@ func (r *Router) handleFixViolation(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// The fix may rewrite local fanart (and may fail half-way): resolve the
+	// artist now and drop the backdrop-sources memo on every exit.
+	if artistID := r.violationArtistID(req.Context(), id); artistID != "" {
+		defer r.invalidateBackdropSources(artistID)
+	}
+
 	// Capture pre-fix state so the fix can be reverted within the undo window.
 	// Short-circuit when undo is disabled (undoStore is nil).
 	var pfs *preFixState
@@ -356,6 +362,12 @@ func (r *Router) handleUndoFix(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(req.Context()), 30*time.Second)
 	defer cancel()
 
+	// A revert that fails half-way (one file restored, another not) has still
+	// changed the folder: resolve the artist now, invalidate on every exit.
+	if artistID := r.violationArtistID(ctx, entry.ViolationID); artistID != "" {
+		defer r.invalidateBackdropSources(artistID)
+	}
+
 	if err := entry.Revert(ctx); err != nil {
 		r.logger.Error("undo fix failed", "violation_id", entry.ViolationID, "error", err)
 		writeError(w, req, http.StatusInternalServerError, "failed to revert fix")
@@ -619,6 +631,8 @@ func (r *Router) runFixAll(reqCtx context.Context, violations []rule.RuleViolati
 				}
 				progress.mu.Unlock()
 			}
+
+			r.invalidateBackdropSources(artistID)
 
 			// Yield between artist groups to let HTTP handlers acquire the
 			// SQLite write lock, keeping the UI responsive.

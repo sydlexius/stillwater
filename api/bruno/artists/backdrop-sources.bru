@@ -1,0 +1,35 @@
+meta {
+  name: Backdrop Sources Classification
+  type: http
+  seq: 27
+}
+
+get {
+  url: {{apiBase}}/artists/no-such-artist/backdrop-sources
+  body: none
+  auth: none
+}
+
+headers {
+  Cookie: session={{sessionToken}}
+}
+
+docs {
+  Read-only classification of one artist's platform backdrops (#2882 S2b): per
+  enabled, healthy connection, each server backdrop with its sha256, twin
+  status against the local folder, and the prune's own verdict.
+  GET /api/v1/artists/{id}/backdrop-sources?refresh=1 (refresh bypasses the
+  10-minute display memo).
+
+  Admin-gated in-handler (requireForeignAdmin): 401 unauthenticated, 403 for a
+  non-admin. The CI session is the bootstrap admin, so the gate passes.
+
+  Empty-CI-DB expectation asserted here: no artist exists, so the handler
+  returns a deterministic 404 without needing a seeded connection.
+}
+
+tests {
+  test("returns 404 for an unknown artist", function() {
+    expect(res.status).to.equal(404);
+  });
+}

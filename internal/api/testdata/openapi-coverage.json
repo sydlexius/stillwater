@@ -175,6 +175,13 @@
     "covered": true
   },
   {
+    "operationId": "classifyBackdropSources",
+    "method": "GET",
+    "path": "/artists/{id}/backdrop-sources",
+    "handler": "handleBackdropSources",
+    "covered": true
+  },
+  {
     "operationId": "clearCache",
     "method": "DELETE",
     "path": "/settings/cache",

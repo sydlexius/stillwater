@@ -384,6 +384,7 @@ func (r *Router) removeForeignFile(ctx context.Context, entry foreign.Entry) err
 	if err != nil || r.imageDir(a) == "" {
 		return filesystem.RemoveFileSafe(entry.FilePath)
 	}
+	defer r.invalidateBackdropSources(a.ID) // a foreign image may still sit in the fanart set
 	return r.fanartRemovals.RemoveFanartRecorded(ctx, r.imageDir(a), a.ID, entry.FilePath, filesystem.RemoveFileSafe, nil)
 }
 

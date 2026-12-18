@@ -1237,6 +1237,10 @@ func (p *platformImagePipeline) downloadBackdrops(ctx context.Context, backdropT
 		}
 	}
 
+	// Each download below, and the compaction after it, can change the folder
+	// even when the import then stops early: drop the memo on every exit.
+	defer r.invalidateBackdropSources(a.ID)
+
 	downloaded := 0
 	duplicates := 0
 	anyExisted := false
