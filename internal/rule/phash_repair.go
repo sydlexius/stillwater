@@ -925,6 +925,7 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 ) (removedNames []string, skipped map[int]string, err error) {
 	type stagedSlot struct{ origPath, tombPath string }
 	var staged []stagedSlot
+	var tombs []string // tomb paths of the staged slots, for the final unlink
 	skipped = make(map[int]string)
 	survivors := make([]string, 0, len(paths))
 
@@ -997,6 +998,7 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 			continue
 		}
 		staged = append(staged, stagedSlot{origPath: path, tombPath: tombPath})
+		tombs = append(tombs, tombPath)
 		removedNames = append(removedNames, filepath.Base(path))
 	}
 	if len(staged) == 0 {
@@ -1009,18 +1011,27 @@ func (p *Pipeline) stageAndCommitPHashRemoval(
 				len(removedNames), strings.Join(removedNames, ", "), a.Name, err))
 	}
 
-	for _, s := range staged {
-		if rmErr := os.Remove(s.tombPath); rmErr != nil {
-			p.logger.Warn("removing staged backdrop tomb after renumber",
-				slog.String("op_id", opID), slog.String("artist", a.Name),
-				slog.String("tomb", filepath.Base(s.tombPath)), slog.String("error", rmErr.Error()))
-		}
-	}
+	// #2712/#3175: mark the delete intent at the commit point, before the first
+	// tomb unlink (an earlier marker would outlive a rollback).
+	img.MarkDeleteIntent(a.Path, "fanart")
+	p.unlinkStagedTombs(ctx, a, opID, tombs)
 	p.logger.Info("phash back-out removed slots locally",
 		slog.String("op_id", opID), slog.String("artist_id", a.ID),
 		slog.String("artist", a.Name), slog.Int("slots_removed", len(removedNames)),
 		slog.String("files", strings.Join(removedNames, ", ")))
 	return removedNames, skipped, nil
+}
+
+// unlinkStagedTombs unlinks the staged tombs after the renumber committed,
+// through the shared recorder (#3175 S2c); a failed unlink only logs.
+func (p *Pipeline) unlinkStagedTombs(ctx context.Context, a *artist.Artist, opID string, tombs []string) {
+	for _, tomb := range tombs {
+		if rmErr := p.removalRecorder.RemoveFanartRecorded(ctx, a.Path, a.ID, tomb, os.Remove, nil); rmErr != nil {
+			p.logger.Warn("removing staged backdrop tomb after renumber",
+				slog.String("op_id", opID), slog.String("artist", a.Name),
+				slog.String("tomb", filepath.Base(tomb)), slog.String("error", rmErr.Error()))
+		}
+	}
 }
 
 // skipReasonReadFailed is the skip reason for a staged slot whose tomb could
@@ -1247,6 +1258,8 @@ func (p *Pipeline) restoreOneQuarantined(
 	}
 	switch {
 	case exact:
+		// The bytes are on disk again: clear their stale removal record.
+		p.removalRecorder.ClearFanartRemoval(ctx, a.ID, img.ContentHash(data))
 		// A byte-identical copy is on disk, so the quarantine's copy is
 		// redundant and consuming it destroys nothing: the exact bytes
 		// remain recoverable from the artist directory itself. This is
@@ -1312,6 +1325,8 @@ func (p *Pipeline) restoreOneQuarantined(
 	if err := img.WriteFanartBytes(target, data); err != nil {
 		return restoreOutcomeUnset, err
 	}
+	// The bytes are local again: clear their removal record (#3175 S2c).
+	p.removalRecorder.ClearFanartRemoval(ctx, a.ID, img.ContentHash(data))
 	// Invalidate the artist's stored fanart hashes: a new slot exists and
 	// the cached rows no longer describe the directory. Same reasoning as
 	// RenumberFanart's unconditional invalidation -- a stale hash left

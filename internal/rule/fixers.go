@@ -1284,6 +1284,8 @@ type ExtraneousImagesFixer struct {
 	platformService *platform.Service
 	fsCheck         *SharedFSCheck
 	logger          *slog.Logger
+	// removalRecorder records this fixer's deletions (#3175 S2c); nil = plain unlinks.
+	removalRecorder *img.FanartRemovalRecorder
 }
 
 // NewExtraneousImagesFixer creates an ExtraneousImagesFixer.
@@ -1293,6 +1295,16 @@ func NewExtraneousImagesFixer(platformService *platform.Service, fsCheck *Shared
 		fsCheck:         fsCheck,
 		logger:          logger,
 	}
+}
+
+// SetFanartRemovalRecorder wires the shared recorder (startup only).
+func (f *ExtraneousImagesFixer) SetFanartRemovalRecorder(rec *img.FanartRemovalRecorder) {
+	f.removalRecorder = rec
+}
+
+// FanartRemovalRecorder returns the wired recorder, or nil (boot-wiring tests).
+func (f *ExtraneousImagesFixer) FanartRemovalRecorder() *img.FanartRemovalRecorder {
+	return f.removalRecorder
 }
 
 // CanFix returns true for the extraneous_images rule.
@@ -1402,7 +1414,7 @@ func (f *ExtraneousImagesFixer) reportPartialExtraneousRemoval(a *artist.Artist,
 // fixer's FixResult leaves ImageType empty, so its own later push goes
 // through PublishMetadata, which never reaches reassertLocalImage -- it
 // cannot self-suppress.
-func (f *ExtraneousImagesFixer) removeExtraneousFiles(a *artist.Artist, entries []os.DirEntry, expected map[string]bool) (deleted, failed []string, attempted int) {
+func (f *ExtraneousImagesFixer) removeExtraneousFiles(ctx context.Context, a *artist.Artist, entries []os.DirEntry, expected map[string]bool) (deleted, failed []string, attempted int) {
 	marked := false
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -1426,7 +1438,8 @@ func (f *ExtraneousImagesFixer) removeExtraneousFiles(a *artist.Artist, entries 
 		}
 
 		attempted++
-		if rmErr := fixerRemove(target); rmErr != nil {
+		// Recorded unless the same bytes are still local (#3175 S2c).
+		if rmErr := f.removalRecorder.RemoveFanartRecorded(ctx, a.Path, a.ID, target, fixerRemove, nil); rmErr != nil {
 			f.logger.Warn("failed to delete extraneous image",
 				slog.String("path", target), slog.String("error", rmErr.Error()))
 			failed = append(failed, name)
@@ -1492,7 +1505,7 @@ func (f *ExtraneousImagesFixer) Fix(ctx context.Context, a *artist.Artist, _ *Vi
 		return nil, fmt.Errorf("reading directory: %w", readErr)
 	}
 
-	deleted, failed, attempted := f.removeExtraneousFiles(a, entries, expected)
+	deleted, failed, attempted := f.removeExtraneousFiles(ctx, a, entries, expected)
 
 	if len(deleted) > 0 && len(failed) > 0 {
 		return f.reportPartialExtraneousRemoval(a, attempted, deleted, failed), nil
@@ -2273,6 +2286,8 @@ type ImageDuplicateFixer struct {
 	logger            *slog.Logger
 	platformPrune     platformPruneSlot // #3138; see SetPlatformPruner
 	now               func() time.Time  // clock seam for quarantineStrandedTomb names; time.Now in production
+	// removalRecorder records the tombs this fixer unlinks (#3175 S2c); nil = plain unlinks.
+	removalRecorder *img.FanartRemovalRecorder
 }
 
 // NewImageDuplicateFixer creates an ImageDuplicateFixer.
@@ -2290,6 +2305,16 @@ func NewImageDuplicateFixer(db *sql.DB, platformService *platform.Service, fsChe
 // CanFix returns true for both the exact and perceptual duplicate rules.
 func (f *ImageDuplicateFixer) CanFix(v *Violation) bool {
 	return v.RuleID == RuleImageDuplicate || v.RuleID == RuleImageDuplicateExact
+}
+
+// SetFanartRemovalRecorder wires the shared recorder (startup only).
+func (f *ImageDuplicateFixer) SetFanartRemovalRecorder(rec *img.FanartRemovalRecorder) {
+	f.removalRecorder = rec
+}
+
+// FanartRemovalRecorder returns the wired recorder, or nil (boot-wiring tests).
+func (f *ImageDuplicateFixer) FanartRemovalRecorder() *img.FanartRemovalRecorder {
+	return f.removalRecorder
 }
 
 // deletionSetFor picks the redundant slots for the rule that raised the
@@ -2937,9 +2962,11 @@ func (f *ImageDuplicateFixer) deleteDuplicateFanartWithRollback(ctx context.Cont
 		img.MarkDeleteIntent(a.Path, "fanart")
 	}
 
-	// Committed: permanently unlink the tombs.
+	// Committed: unlink the tombs through the recorder. An EXACT tomb has a
+	// surviving twin, so nothing is recorded; a PERCEPTUAL one is only similar,
+	// so its record IS written (#3175 S2c).
 	for _, s := range staged {
-		if rmErr := fixerRemove(s.tombPath); rmErr != nil {
+		if rmErr := f.removalRecorder.RemoveFanartRecorded(ctx, a.Path, a.ID, s.tombPath, fixerRemove, nil); rmErr != nil {
 			f.logger.Warn("removing staged duplicate-fanart tomb after renumber",
 				"artist", a.Name, "tomb", filepath.Base(s.tombPath), "error", rmErr)
 		}

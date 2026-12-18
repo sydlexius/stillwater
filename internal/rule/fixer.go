@@ -13,6 +13,7 @@ import (
 
 	"github.com/sydlexius/stillwater/internal/artist"
 	"github.com/sydlexius/stillwater/internal/event"
+	img "github.com/sydlexius/stillwater/internal/image"
 	"github.com/sydlexius/stillwater/internal/logging"
 	"github.com/sydlexius/stillwater/internal/provider"
 	"github.com/sydlexius/stillwater/internal/publish"
@@ -223,6 +224,8 @@ type Pipeline struct {
 	// components the pipeline constructs so they tag themselves once (#2787).
 	baseLogger *slog.Logger
 	now        func() time.Time // clock seam for quarantineStrandedTomb names; time.Now in production
+	// removalRecorder records the phash back-out's deletions (#3175 S2c); nil = plain unlinks.
+	removalRecorder *img.FanartRemovalRecorder
 	// stageHook is a test seam, nil in production: the phash back-out calls it
 	// with a point ("before_quarantine", "before_rename", "after_rename") and a
 	// slot's path, so a test can change the file between two steps.
@@ -391,6 +394,16 @@ func (p *Pipeline) SetHistoryService(h *artist.HistoryService) {
 	p.historyServiceMu.Lock()
 	p.historyService = h
 	p.historyServiceMu.Unlock()
+}
+
+// SetFanartRemovalRecorder wires the shared recorder (startup only).
+func (p *Pipeline) SetFanartRemovalRecorder(rec *img.FanartRemovalRecorder) {
+	p.removalRecorder = rec
+}
+
+// FanartRemovalRecorder returns the wired recorder, or nil (boot-wiring tests).
+func (p *Pipeline) FanartRemovalRecorder() *img.FanartRemovalRecorder {
+	return p.removalRecorder
 }
 
 // getHistoryService returns the currently installed HistoryService under the
