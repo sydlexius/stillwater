@@ -206,6 +206,10 @@ type Application struct {
 	collisionNotifier   *collision.Notifier
 	pipeline            *rule.Pipeline
 	imageDupFixer       *rule.ImageDuplicateFixer
+	extraneousFixer     *rule.ExtraneousImagesFixer
+	// fanartRemovals is the ONE shared recorder for local fanart deletions
+	// (#3175 S2c); the router, built later, reuses it.
+	fanartRemovals      *img.FanartRemovalRecorder
 	platformDupSweep    *publish.PlatformDupSweep
 	bulkService         *rule.BulkService
 	bulkExecutor        *rule.BulkExecutor
@@ -1067,13 +1071,15 @@ func (a *Application) wireRuleEngine(ctx context.Context, logger *slog.Logger) e
 	// #3138: held so its platform phase can be late-wired once the Router (the
 	// owner of the caches a platform delete must invalidate) exists.
 	a.imageDupFixer = rule.NewImageDuplicateFixer(a.db, a.platformService, a.fsCheck, a.artistService, logger)
+	extraneousFixer := rule.NewExtraneousImagesFixer(a.platformService, a.fsCheck, logger)
+	a.extraneousFixer = extraneousFixer
 
 	fixers := []rule.Fixer{
 		rule.NewNFOFixer(a.nfoSnapshotService, a.nfoSettingsService, a.fsCheck, a.expectedWrites, a.publisher, a.platformService),
 		metadataFixer,
 		rule.NewNameLanguageFixer(a.orchestrator, logger),
 		imageFixer,
-		rule.NewExtraneousImagesFixer(a.platformService, a.fsCheck, logger),
+		extraneousFixer,
 		logoPaddingFixer,
 		rule.NewDirectoryRenameFixer(a.fsCheck, a.artistService, logger),
 		rule.NewBackdropSequencingFixer(a.platformService, a.fsCheck, a.artistService, logger),
@@ -1086,6 +1092,13 @@ func (a *Application) wireRuleEngine(ctx context.Context, logger *slog.Logger) e
 	// Late-wire the collision fixer's remediator now that the pipeline exists.
 	collisionFixer.SetRemediator(a.pipeline)
 
+	// #3175 S2c: one shared recorder for every deliberate local fanart
+	// deletion, built before the HTTP router, which reuses it.
+	a.fanartRemovals = img.NewFanartRemovalRecorder(logger)
+	a.fanartRemovals.SetLedger(pushledger.New(db))
+	a.pipeline.SetFanartRemovalRecorder(a.fanartRemovals)
+	a.imageDupFixer.SetFanartRemovalRecorder(a.fanartRemovals)
+	extraneousFixer.SetFanartRemovalRecorder(a.fanartRemovals)
 	// The library scan clears every removal record whose bytes are local
 	// again (size-first compare, artists without records cost nothing).
 	a.scannerService.SetRemovalLedger(pushledger.New(db))
