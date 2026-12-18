@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/sydlexius/stillwater/internal/artist"
@@ -31,6 +32,10 @@ const classifyErrorServerUnreadable = "the media server could not be read"
 // classifyPassTimeout bounds one shared classification pass. A var, not a
 // const, solely so tests can shorten it; production never reassigns it.
 var classifyPassTimeout = 2 * time.Minute
+
+// classifyJoinedHook, when set (tests only), runs in each caller right after it
+// has registered on the artist's shared pass.
+var classifyJoinedHook func()
 
 // InvalidateBackdropSources drops the artist's memoized classification. Local
 // fanart writes (upload, delete, revert) never reach a platform, so they cannot
@@ -81,6 +86,9 @@ func (p *Publisher) ClassifyPlatformBackdrops(ctx context.Context, artistID stri
 		defer cancel()
 		return p.classifyBackdrops(passCtx, a)
 	})
+	if classifyJoinedHook != nil {
+		classifyJoinedHook()
+	}
 	select {
 	case <-ctx.Done():
 		return BackdropSourcesResult{}, ctx.Err()
@@ -146,6 +154,7 @@ func (p *Publisher) classifyBackdrops(ctx context.Context, a *artist.Artist) (Ba
 		}
 	}
 
+	opts.CollectMetadata = true // phash and size for every readable slot, locked or not
 	if err := p.classifyConnections(ctx, a, pids, opts, twinsKnown, undetermined, &result); err != nil {
 		return BackdropSourcesResult{}, err
 	}
@@ -194,7 +203,10 @@ func (p *Publisher) classifyConnections(ctx context.Context, a *artist.Artist, p
 		// Scan under the per-target lock (quiet: no write is announced), so a
 		// concurrent write either finishes first or waits; the memo's dirty flag
 		// then refuses to store this result.
-		unlock := p.lockPhashTargetQuiet(pid.ConnectionID, pid.PlatformArtistID)
+		unlock, lockErr := p.lockPhashTargetQuietCtx(ctx, pid.ConnectionID, pid.PlatformArtistID)
+		if lockErr != nil {
+			return lockErr // the pass deadline ended the wait for a writer
+		}
 		scan, scanErr := scanBackdrops(ctx, client, pid.PlatformArtistID, opts)
 		unlock()
 		if scanErr != nil {
@@ -245,10 +257,8 @@ func classifySlots(ctx context.Context, client backdropPruneClient, pid artist.P
 		}
 		content := sha256.Sum256(data)
 		scan.hashes, scan.sizes = [][32]byte{content}, []int{len(data)}
-		if twinsKnown {
-			if fp, fpErr := fingerprintBackdrop(0, data, content, opts.LocalTwins); fpErr == nil {
-				scan.fingerprints = []backdropFingerprint{fp}
-			}
+		if fp, fpErr := fingerprintBackdrop(0, data, content, opts.LocalTwins); fpErr == nil {
+			scan.fingerprints = []backdropFingerprint{fp}
 		}
 	}
 	verdict := make(map[int]redundantBackdrop, len(scan.redundant))
@@ -277,6 +287,30 @@ func classifySlots(ctx context.Context, client backdropPruneClient, pid artist.P
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// classifyLockPoll is how often lockPhashTargetQuietCtx retries a held target.
+const classifyLockPoll = 10 * time.Millisecond
+
+// lockPhashTargetQuietCtx is lockPhashTargetQuiet for a reader with a deadline:
+// the same per-target mutex (so it serializes with every writer exactly as the
+// blocking form does, and no writer's locking changes), acquired by polling
+// TryLock so ctx can end the wait. A sync.Mutex cannot be waited on with a
+// ctx. The poll is not FIFO-fair against writers parked in Lock, which is fine
+// for a display-only reader. On expiry it returns ctx.Err() and holds nothing.
+func (p *Publisher) lockPhashTargetQuietCtx(ctx context.Context, connectionID, platformArtistID string) (func(), error) {
+	m, _ := p.phashTargetLocks.LoadOrStore(backdropTargetKey(connectionID, platformArtistID), &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	tick := time.NewTicker(classifyLockPoll)
+	defer tick.Stop()
+	for !mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
+	}
+	return mu.Unlock, nil
 }
 
 // twinClaim reports whether the local folder holds content. Null, never false,

@@ -437,11 +437,16 @@ func TestClassifyPlatformBackdrops_ArtistAbsentOnServerIsZeroSlots(t *testing.T)
 }
 
 // TestClassifyPlatformBackdrops_ASharedPassSurvivesTheFirstCallerLeaving: the
-// caller that started a shared pass canceling must not fail the one that joined.
+// caller that started a shared pass canceling must not fail the one that joined,
+// and the two callers must have shared ONE pass. Not parallel: it sets a package hook.
 func TestClassifyPlatformBackdrops_ASharedPassSurvivesTheFirstCallerLeaving(t *testing.T) {
 	fake, dir := twinFake(t)
+	counted := &countingBackdropClient{fakeBackdropClient: fake}
+	joined := make(chan struct{}, 2)
+	classifyJoinedHook = func() { joined <- struct{}{} }
+	t.Cleanup(func() { classifyJoinedHook = nil })
 	started, proceed := make(chan struct{}), make(chan struct{})
-	p := classifyPublisherFake(t, &hookingBackdropClient{backdropPruneClient: fake, hook: func() {
+	p := classifyPublisherFake(t, &hookingBackdropClient{backdropPruneClient: counted, hook: func() {
 		close(started)
 		<-proceed
 	}}, dir)
@@ -458,7 +463,8 @@ func TestClassifyPlatformBackdrops_ASharedPassSurvivesTheFirstCallerLeaving(t *t
 		res2, err2 = p.ClassifyPlatformBackdrops(context.Background(), "a1", false)
 		done <- struct{}{}
 	}()
-	time.Sleep(100 * time.Millisecond) // the second caller joins the running pass
+	<-joined // each caller has registered on the shared pass
+	<-joined
 	cancel1()
 	<-done // the first caller returns on its own cancellation
 	if !errors.Is(err1, context.Canceled) {
@@ -468,6 +474,72 @@ func TestClassifyPlatformBackdrops_ASharedPassSurvivesTheFirstCallerLeaving(t *t
 	<-done
 	if err2 != nil || len(res2.Connections) != 1 || res2.Connections[0].State != ClassifyStateDetermined {
 		t.Fatalf("second caller = %+v, %v; want the shared pass's determined answer", res2, err2)
+	}
+	if counted.detailCalls != 1 {
+		t.Errorf("underlying passes = %d, want exactly 1 shared pass", counted.detailCalls)
+	}
+}
+
+// TestClassifyPlatformBackdrops_WaitForAWriterEndsAtThePassDeadline: a writer
+// holding the target past the pass deadline must not hold the pass (and every
+// caller sharing it) past it. Not parallel: it shortens a package var.
+func TestClassifyPlatformBackdrops_WaitForAWriterEndsAtThePassDeadline(t *testing.T) {
+	old := classifyPassTimeout
+	classifyPassTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { classifyPassTimeout = old })
+	fake, dir := twinFake(t)
+	p := classifyPublisherFake(t, fake, dir)
+	unlock := p.lockPhashTargetQuiet("c-emby", "p1") // the writer
+	var once sync.Once
+	release := func() { once.Do(unlock) }
+	t.Cleanup(release)
+	time.AfterFunc(5*time.Second, release) // bounds a regression's wait; the test fails first
+
+	start := time.Now()
+	_, err := p.ClassifyPlatformBackdrops(context.Background(), "a1", false)
+	if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed > 2*time.Second {
+		t.Fatalf("classify = %v after %v; want the pass deadline (DeadlineExceeded) well under 2s", err, elapsed)
+	}
+	release()
+	if c := classifyOne(t, p, false).Connections; len(c) != 1 || c[0].State != ClassifyStateDetermined {
+		t.Fatalf("after the writer left: %+v, want determined (the timed-out wait must hold no lock)", c)
+	}
+}
+
+// TestClassifyPlatformBackdrops_MetadataForEveryReadableSlot: phash and size
+// come from the bytes the pass already holds, so every decodable slot carries
+// them whether or not the perceptual tier runs (a locked artist), and one
+// undecodable slot does not hide the rest. The prune's own verdicts are
+// separate and are pinned by the dry-run comparison test.
+func TestClassifyPlatformBackdrops_MetadataForEveryReadableSlot(t *testing.T) {
+	good, other := fieldJPEG(t, 7, 1), fieldJPEG(t, 99, 2)
+	garbage := []byte("not an image")
+	cases := []struct {
+		name    string
+		locked  bool
+		slots   [][]byte
+		decoded []bool // which slots must carry phash, width and height
+	}{
+		{"locked artist", true, [][]byte{good, other}, []bool{true, true}},
+		{"locked, single slot", true, [][]byte{good}, []bool{true}},
+		{"undecodable slot first", false, [][]byte{garbage, other}, []bool{false, true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeBackdropClient{backdrops: tc.slots, failAt: -1, failDeleteAt: -1}
+			p := classifyPublisherFake(t, fake, localDir(t, good))
+			p.artistGetter.(*classifyArtistGetter).byID["a1"].Locked = tc.locked
+			conn := classifyOne(t, p, false).Connections[0]
+			if len(conn.Slots) != len(tc.slots) {
+				t.Fatalf("slots = %d, want %d", len(conn.Slots), len(tc.slots))
+			}
+			for i, want := range tc.decoded {
+				s := conn.Slots[i]
+				if got := s.PHash != nil && s.Width != nil && s.Height != nil; got != want {
+					t.Errorf("slot %d carries metadata = %v, want %v (%+v)", i, got, want, s)
+				}
+			}
+		})
 	}
 }
 
