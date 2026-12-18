@@ -497,6 +497,7 @@ func (r *Router) handleFanartSlotAssign(w http.ResponseWriter, req *http.Request
 	r.enforceCacheLimitIfNeeded(req.Context(), a)
 
 	r.updateArtistFanartCount(req.Context(), a)
+	r.invalidateBackdropSources(a.ID)
 
 	// Sync all fanart to connected platforms.
 	syncCtx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
@@ -630,6 +631,7 @@ func (r *Router) handleFanartSlotDelete(w http.ResponseWriter, req *http.Request
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
+	r.invalidateBackdropSources(a.ID)
 
 	// Only sync to platforms if renumbering succeeded -- pushing misindexed
 	// fanart would corrupt platform galleries too.
@@ -869,6 +871,7 @@ func (r *Router) handleFanartReorder(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
+	r.invalidateBackdropSources(a.ID)
 
 	// Sync reordered fanart to connected platforms.
 	syncCtx, cancel := context.WithTimeout(req.Context(), 30*time.Second)

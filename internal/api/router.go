@@ -1208,6 +1208,11 @@ func (r *Router) Handler(ctx context.Context) http.Handler {
 	// Read-only list of an artist's quarantined back-outs (#2882): finds the
 	// op_id the restore above needs. Admin-gated in-handler; no singleton.
 	mux.HandleFunc("GET "+bp+"/api/v1/artists/{id}/backdrop-repairs", wrapAuth(r.handlePHashRepairRuns, authMw))
+	// Read-only classification of an artist's platform backdrops (#2882 S2b):
+	// which server copies the local folder holds, plus the prune's verdict per
+	// slot, for the "Check media servers" panel. Admin-gated in-handler; no
+	// singleton (it changes nothing).
+	mux.HandleFunc("GET "+bp+"/api/v1/artists/{id}/backdrop-sources", wrapAuth(r.handleBackdropSources, authMw))
 	// Image registry repair (#2669): rebuild missing artist_images rows from
 	// the files on disk, then restore exists_flag for rows whose file is
 	// confirmed present. Registered as a plain /api/v1 POST alongside the

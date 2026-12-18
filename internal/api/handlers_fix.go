@@ -106,6 +106,9 @@ func (r *Router) handleFixViolation(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	// A fix may rewrite local fanart, so the backdrop-sources memo is stale.
+	r.invalidateBackdropSourcesForViolation(req.Context(), id)
+
 	// Fixing a violation changes the artist's health score.
 	r.InvalidateHealthCache()
 
@@ -374,6 +377,8 @@ func (r *Router) handleUndoFix(w http.ResponseWriter, req *http.Request) {
 
 	r.logger.Info("fix reverted", "violation_id", entry.ViolationID)
 
+	r.invalidateBackdropSourcesForViolation(ctx, entry.ViolationID)
+
 	// Undoing a fix restores pre-fix state, changing health scores.
 	r.InvalidateHealthCache()
 
@@ -619,6 +624,8 @@ func (r *Router) runFixAll(reqCtx context.Context, violations []rule.RuleViolati
 				}
 				progress.mu.Unlock()
 			}
+
+			r.invalidateBackdropSources(artistID)
 
 			// Yield between artist groups to let HTTP handlers acquire the
 			// SQLite write lock, keeping the UI responsive.

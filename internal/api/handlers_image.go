@@ -242,6 +242,9 @@ func (r *Router) finalizeImageSave(ctx context.Context, w http.ResponseWriter, a
 	if opts.publishOrder == publishBeforeRuleEval {
 		publish()
 	}
+	if imageType == "fanart" {
+		r.invalidateBackdropSources(a.ID)
+	}
 	r.InvalidateHealthCache()
 	// Re-evaluate rules after a successful image write so image-related
 	// violations (missing thumbnail, fanart count, etc.) auto-clear in auto
@@ -2291,6 +2294,7 @@ func (r *Router) handleDeleteImage(w http.ResponseWriter, req *http.Request) {
 			removeFailed = true
 		}
 		r.updateArtistFanartCount(req.Context(), a)
+		r.invalidateBackdropSources(a.ID)
 		if r.eventBus != nil {
 			r.eventBus.Publish(event.Event{
 				Type: event.ArtistUpdated,
@@ -2903,6 +2907,9 @@ func (r *Router) handleImageRevert(w http.ResponseWriter, req *http.Request) {
 // matching every other write path (#1837).
 func (r *Router) revertSideEffects(ctx context.Context, a *artist.Artist, imageType string) []string {
 	r.enforceCacheLimitIfNeeded(ctx, a)
+	if imageType == "fanart" {
+		r.invalidateBackdropSources(a.ID)
+	}
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{Type: event.ArtistUpdated, Data: map[string]any{"artist_id": a.ID}})
 	}
@@ -3335,6 +3342,7 @@ func (r *Router) handleFanartBatchDelete(w http.ResponseWriter, req *http.Reques
 	}
 
 	r.updateArtistFanartCount(req.Context(), a)
+	r.invalidateBackdropSources(a.ID)
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{
 			Type: event.ArtistUpdated,
@@ -3463,6 +3471,7 @@ func (r *Router) handleFanartBatchFetch(w http.ResponseWriter, req *http.Request
 		r.enforceCacheLimitIfNeeded(req.Context(), a)
 	}
 	r.updateArtistFanartCount(req.Context(), a)
+	r.invalidateBackdropSources(a.ID)
 	if r.eventBus != nil {
 		r.eventBus.Publish(event.Event{
 			Type: event.ArtistUpdated,
