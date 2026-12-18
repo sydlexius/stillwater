@@ -17,9 +17,10 @@ type FanartRemovalLedger interface {
 	ClearRemoval(ctx context.Context, artistID, contentHash string) error
 }
 
-// removalRecordTimeout bounds the post-unlink check plus the ledger write,
-// which run on a context detached from the request.
-const removalRecordTimeout = 5 * time.Second
+// removalRecordTimeout bounds the pre-delete read and the post-unlink check
+// plus ledger write (the latter on a context detached from the request). A
+// variable so a test can lower it.
+var removalRecordTimeout = 5 * time.Second
 
 // RemovalBudget bounds the total time one batch of removals may spend hashing
 // and recording. Once exhausted the remaining files are still DELETED, just
@@ -90,17 +91,18 @@ func (r *FanartRemovalRecorder) SetLedger(l FanartRemovalLedger) {
 // An exhausted budget still deletes but reads and records nothing. A failed
 // hash, listing or record warns and never fails the delete.
 func (r *FanartRemovalRecorder) RemoveFanartRecorded(ctx context.Context, dir, artistID, path string, remove func(string) error, budget *RemovalBudget) error {
-	if r == nil {
-		return remove(path)
-	}
 	if remove == nil {
 		remove = os.Remove
 	}
-	if budget.Exhausted() {
+	if r == nil || budget.Exhausted() {
 		return remove(path)
 	}
-	readCtx, cancelRead := budget.bind(ctx)
+	// Bounded even without a budget (a stalled mount must not hold the unlink),
+	// then ended earlier by the budget's deadline.
+	readCtx, cancelRead := context.WithTimeout(ctx, removalRecordTimeout)
+	readCtx, cancelBudget := budget.bind(readCtx)
 	data, err := removalReadFile(readCtx, path)
+	cancelBudget()
 	cancelRead()
 	if err != nil {
 		// A missing file (an alternate-extension probe) is nothing to record;
@@ -128,13 +130,21 @@ func (r *FanartRemovalRecorder) recordRemovalIfBytesGone(ctx context.Context, di
 	defer cancel()
 
 	hash := ContentHash(data)
-	held, _, err := HeldLocally(rctx, dir, []HashSize{{Size: int64(len(data)), Hash: hash}}, false)
+	// The survivor checks also end at the budget's deadline; the ledger calls
+	// stay on rctx.
+	hctx, cancelHeld := budget.bind(rctx)
+	defer cancelHeld()
+	stillLocal := func() (bool, error) {
+		held, _, err := HeldLocally(hctx, dir, []HashSize{{Size: int64(len(data)), Hash: hash}}, false)
+		return len(held) == 1 && held[0], err
+	}
+	local, err := stillLocal()
 	if err != nil {
 		r.logger.Warn("not recording fanart removal: could not check the remaining files",
 			slog.String("artist_id", artistID), slog.String("error", err.Error()))
 		return
 	}
-	if len(held) == 1 && held[0] {
+	if local {
 		// The bytes are still local: removing one copy is not a removal.
 		return
 	}
@@ -150,6 +160,25 @@ func (r *FanartRemovalRecorder) recordRemovalIfBytesGone(ctx context.Context, di
 	if err := r.ledger.RecordRemoval(rctx, artistID, hash, int64(len(data))); err != nil {
 		r.logger.Warn("recording fanart removal; the delete itself succeeded",
 			slog.String("artist_id", artistID), slog.String("error", err.Error()))
+		return
+	}
+	// A restore may have put the bytes back between the check and the write
+	// (clearing a record that did not exist yet): withdraw a stale record, which
+	// could later delete a server image. Cross-package locks cannot cover this.
+	// Any doubt means no record, so a re-check that cannot run withdraws it too.
+	local, err = stillLocal()
+	if err != nil {
+		r.logger.Warn("fanart removal could not be re-verified; withdrawing the record",
+			slog.String("artist_id", artistID), slog.String("error", err.Error()))
+	}
+	if local || err != nil {
+		// A fresh bound: rctx may be what just ran out.
+		wctx, cancelWithdraw := context.WithTimeout(context.WithoutCancel(ctx), removalRecordTimeout)
+		defer cancelWithdraw()
+		if err := r.ledger.ClearRemoval(wctx, artistID, hash); err != nil {
+			r.logger.Warn("withdrawing a removal record",
+				slog.String("artist_id", artistID), slog.String("error", err.Error()))
+		}
 	}
 }
 

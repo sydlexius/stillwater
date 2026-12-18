@@ -3,6 +3,7 @@ package image
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,8 +18,9 @@ type fakeRemovalLedger struct {
 	recorded    []string // hashes recorded for artist-1
 	cleared     []string
 	recordErr   error
-	hasDeadline bool  // the last record's context, snapshotted AT RECORD TIME
-	ctxErr      error // (the recorder cancels it right after the call)
+	hasDeadline bool   // the last record's context, snapshotted AT RECORD TIME
+	ctxErr      error  // (the recorder cancels it right after the call)
+	afterRecord func() // runs inside RecordRemoval, to interleave a concurrent restore
 }
 
 func (f *fakeRemovalLedger) RecordRemoval(ctx context.Context, _, contentHash string, _ int64) error {
@@ -30,6 +32,9 @@ func (f *fakeRemovalLedger) RecordRemoval(ctx context.Context, _, contentHash st
 	f.recorded = append(f.recorded, contentHash)
 	f.ctxErr = ctx.Err()
 	_, f.hasDeadline = ctx.Deadline()
+	if f.afterRecord != nil {
+		f.afterRecord()
+	}
 	return nil
 }
 
@@ -144,10 +149,7 @@ func TestRemoveFanartRecorded_ReturnedBytesAreStillLocal(t *testing.T) {
 func TestRemoveFanartRecorded_FailOpen(t *testing.T) {
 	t.Run("unhashable file", func(t *testing.T) {
 		dir, path := oneFile(t)
-		if err := os.Chmod(path, 0o000); err != nil {
-			t.Fatalf("chmod: %v", err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+		swapReadSeam(t, func(context.Context, string) ([]byte, error) { return nil, fs.ErrPermission }) // chmod 000 is readable as root
 		rec, led := newTestRecorder(t)
 		removeOK(t, rec, dir, path, nil)
 		wantRecorded(t, led)
@@ -180,19 +182,41 @@ func TestRemoveFanartRecorded_SharedBudgetEndsRecording(t *testing.T) {
 // budget is cut; the file is still deleted, unrecorded.
 func TestRemoveFanartRecorded_BudgetEndsASlowRead(t *testing.T) {
 	dir, path := oneFile(t)
-	swapReadSeam(t, func(ctx context.Context, _ string) ([]byte, error) {
-		select {
-		case <-time.After(5 * time.Second):
-			return []byte("bytes-A"), nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	})
+	swapReadSeam(t, func(ctx context.Context, _ string) ([]byte, error) { return stall(ctx) })
 	rec, led := newTestRecorder(t)
 	start := time.Now()
 	removeOK(t, rec, dir, path, NewRemovalBudget(150*time.Millisecond))
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("the removal took %v: the slow read overran the 150ms budget", elapsed)
+	}
+	wantRecorded(t, led)
+}
+
+// stall blocks until ctx ends; the 3s fallback only keeps an unbounded read
+// from hanging the suite (it returns an error, so nothing is recorded).
+func stall(ctx context.Context) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(3 * time.Second):
+		return nil, errors.New("read was never bounded")
+	}
+}
+
+// TestRemoveFanartRecorded_NoBudgetStillBoundsTheRead (CR #2): with a nil
+// budget a stalled pre-delete read ends at removalRecordTimeout; the file is
+// still deleted and nothing is recorded.
+func TestRemoveFanartRecorded_NoBudgetStillBoundsTheRead(t *testing.T) {
+	orig := removalRecordTimeout
+	removalRecordTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { removalRecordTimeout = orig })
+	dir, path := oneFile(t)
+	swapReadSeam(t, func(ctx context.Context, _ string) ([]byte, error) { return stall(ctx) })
+	rec, led := newTestRecorder(t)
+	start := time.Now()
+	removeOK(t, rec, dir, path, nil)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("the removal took %v: the stalled read was not bounded", elapsed)
 	}
 	wantRecorded(t, led)
 }
@@ -219,10 +243,58 @@ func TestRemoveFanartRecorded_RecordSurvivesCanceledRequest(t *testing.T) {
 // TestRemoveFanartRecorded_EdgeCases: ways the record is skipped or the delete
 // defaulted (deleted unless the unlink fails), plus the clear.
 func TestRemoveFanartRecorded_EdgeCases(t *testing.T) {
-	t.Run("nil recorder is a plain remove", func(t *testing.T) {
-		dir := t.TempDir()
+	t.Run("nil recorder with a nil remove func is a plain os.Remove", func(t *testing.T) {
+		dir, path := oneFile(t)
 		var rec *FanartRemovalRecorder
-		removeOK(t, rec, dir, fixture(t, dir, "fanart.jpg", "bytes-A"), nil)
+		if err := rec.RemoveFanartRecorded(context.Background(), dir, "artist-1", path, nil, nil); err != nil {
+			t.Fatalf("RemoveFanartRecorded: %v", err)
+		}
+		gone(t, path)
+	})
+	t.Run("stalled survivor check ends at the budget", func(t *testing.T) {
+		dir, path := oneFile(t)
+		fixture(t, dir, "other.jpg", "bytes-B") // same size: the check reads it
+		swapReadSeam(t, func(ctx context.Context, p string) ([]byte, error) {
+			if filepath.Base(p) == "other.jpg" {
+				return stall(ctx)
+			}
+			return readFileBounded(ctx, p)
+		})
+		rec, led := newTestRecorder(t)
+		start := time.Now()
+		removeOK(t, rec, dir, path, NewRemovalBudget(150*time.Millisecond))
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("the removal took %v: the survivor check overran the 150ms budget", elapsed)
+		}
+		wantRecorded(t, led)
+	})
+	t.Run("bytes restored between check and write withdraw the record", func(t *testing.T) {
+		dir, path := oneFile(t)
+		rec, led := newTestRecorder(t)
+		led.afterRecord = func() { writeFanartFile(t, dir, "restored.jpg", "bytes-A") } // a concurrent restore
+		removeOK(t, rec, dir, path, nil)
+		if hash := ContentHash([]byte("bytes-A")); len(led.cleared) != 1 || led.cleared[0] != hash {
+			t.Errorf("cleared = %v, want the restored bytes' record withdrawn", led.cleared)
+		}
+	})
+	t.Run("failed re-check withdraws the record", func(t *testing.T) {
+		dir, path := oneFile(t)
+		fixture(t, dir, "other.jpg", "bytes-B") // same size: both checks read it
+		rec, led := newTestRecorder(t)
+		reads := 0
+		swapReadSeam(t, func(c context.Context, p string) ([]byte, error) {
+			if filepath.Base(p) == "other.jpg" {
+				if reads++; reads > 1 {
+					return nil, errors.New("read failed")
+				}
+			}
+			return readFileBounded(c, p)
+		})
+		removeOK(t, rec, dir, path, nil)
+		wantRecorded(t, led, "bytes-A")
+		if hash := ContentHash([]byte("bytes-A")); len(led.cleared) != 1 || led.cleared[0] != hash {
+			t.Errorf("cleared = %v, want the record withdrawn when the re-check cannot run", led.cleared)
+		}
 	})
 	t.Run("nil remove func defaults to os.Remove", func(t *testing.T) {
 		dir, path := oneFile(t)
