@@ -9,7 +9,7 @@
     "studio": "remotion studio src/index.ts"
   },
   "dependencies": {
-    "@remotion/cli": "4.0.546",
+    "@remotion/cli": "4.0.551",
     "@remotion/google-fonts": "4.0.546",
     "@remotion/transitions": "4.0.546",
     "react": "19.3.1",
