@@ -34,6 +34,7 @@
     "csv-parse": "^7.0.2",
     "yaml": "^2.8.3",
     "follow-redirects": "^1.16.2",
-    "@azure/msal-node": "^7.1.0"
+    "@azure/msal-node": "^7.1.0",
+    "parse5": "^8.1.1"
   }
 }
