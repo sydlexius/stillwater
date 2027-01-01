@@ -80,6 +80,40 @@ test('769px hands off to the sidebar rather than leaving no nav', async ({ page 
   await expect(page.locator('#sw-sidebar')).toBeVisible();
 });
 
+// On narrow screens the settings rail moves above the pane. Keeping the
+// desktop cross-axis alignment there made the pane as wide as its content.
+test('the settings pane fits below the mobile rail and beside the desktop rail', async ({ page }) => {
+  await page.goto('/next/settings');
+  const layout = page.locator('.sw-next-settings-layout');
+  const pane = page.locator('.sw-next-settings-pane');
+  const rail = page.locator('.sw-next-settings-rail');
+  await expect(pane).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const width of [320, 360, 390, 414, 768, 769, 1023]) {
+    await page.setViewportSize({ width, height: 844 });
+    const overflow = await page.evaluate(() =>
+      document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect.soft(overflow, `horizontal overflow at ${width}px`).toBe(0);
+    expect.soft((await pane.boundingBox()).width, `pane width at ${width}px`)
+      .toBeCloseTo((await layout.boundingBox()).width, 1);
+  }
+
+  await rail.locator('.sw-next-rail-toggle').click();
+  await expect(rail.locator('.sw-next-settings-nav')).toBeVisible();
+  await rail.locator('.sw-next-rail-toggle').click();
+  await expect(rail.locator('.sw-next-settings-nav')).toBeHidden();
+
+  await page.setViewportSize({ width: 1024, height: 844 });
+  await expect(rail.locator('.sw-next-settings-nav')).toBeVisible();
+  await expect(rail).toHaveCSS('position', 'sticky');
+  const railBox = await rail.boundingBox();
+  const paneBox = await pane.boundingBox();
+  expect(railBox.width).toBe(260);
+  expect(railBox.x + railBox.width).toBeLessThanOrEqual(paneBox.x);
+  expect(railBox.height).toBeLessThan(paneBox.height);
+});
+
 // The sheet's non-link actions. These are the ones a markup test cannot reach
 // and the ones the first version of this spec missed entirely: it clicked the
 // trigger and nothing else, so it passed green while Preferences and Help both

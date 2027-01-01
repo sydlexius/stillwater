@@ -7004,11 +7004,15 @@ html[data-motion="on"] .sw-next-artist-detail .sw-field-actions button.htmx-requ
  * shown on narrow viewports where the nav collapses behind it. */
 .sw-next-rail-toggle { display: none; }
 
-/* Narrow viewports: the rail stops being sticky, stacks above the pane, and its
- * section nav collapses behind the hamburger toggle. The content reflows to one
- * column (the layout is flex-column here). */
-@media (max-width: 768px) {
-  .sw-next-settings-layout { flex-direction: column; }
+/* The app sidebar returns at 769px. Keep the settings rail above the pane
+ * until there is room for both navigation columns and the settings controls. */
+@media (max-width: 1023px) {
+  .sw-next-settings-layout {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  /* Allow long library paths to wrap beside the row actions. */
+  .sw-next-settings-pane { overflow-wrap: anywhere; }
   .sw-next-settings-rail {
     position: static;
     flex: 0 0 auto;
