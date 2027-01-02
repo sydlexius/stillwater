@@ -15,7 +15,10 @@
 
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-RUN apk add --no-cache ca-certificates tzdata su-exec bash && \
+# busybox floor: the 2026-12 CVE batch (CVE-2026-38753/54/55) is fixed in
+# 1.38.0-r13 and its grype ignores are dropped, so a cached apk layer must not
+# keep an older busybox. Raise or drop when the base index moves past it.
+RUN apk add --no-cache ca-certificates tzdata su-exec bash "busybox>=1.38.0-r13" && \
     apk upgrade --no-cache
 
 # Create app user (guarded: GID/UID may already be claimed after apk upgrade)
