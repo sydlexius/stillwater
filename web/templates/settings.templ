@@ -3114,7 +3114,7 @@ templ SettingsUpdatesTab(data UpdatesTabData, basePath string) {
 				@components.ContextHelp("help-updates-enabled", t(ctx, "settings.updates.enabled.label"), t(ctx, "settings.updates.enabled.help"), "settings-updates-updates-enabled")
 			</div>
 			<!-- Channel selector -->
-			<div class="flex items-center justify-between gap-4">
+			<div class="flex max-sm:flex-wrap items-center justify-between gap-4">
 				<div>
 					<div class="flex items-center gap-1">
 						<div class="text-sm font-medium text-gray-900 dark:text-gray-100">{ t(ctx, "settings.updates.channel.label") }</div>

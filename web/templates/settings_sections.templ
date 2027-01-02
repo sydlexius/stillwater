@@ -1384,7 +1384,7 @@ templ SectionDatabaseMaintenance(data SettingsData) {
 		<div id="maintenance-status" hx-get="/api/v1/settings/maintenance/status" hx-trigger="load" hx-swap="innerHTML">
 			<p class="text-sm text-gray-500 dark:text-gray-400 italic">{ t(ctx, "common.loading_status") }</p>
 		</div>
-		<div class="flex items-center gap-3 pt-2 border-t border-gray-200 dark:border-gray-700">
+		<div class="flex max-sm:flex-wrap items-center gap-3 pt-2 border-t border-gray-200 dark:border-gray-700">
 			<button
 				type="button"
 				class="text-sm px-3 py-2 rounded bg-blue-600 text-white hover:bg-blue-700 transition-colors"

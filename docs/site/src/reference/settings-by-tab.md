@@ -10,6 +10,10 @@ Stillwater's Settings page is a single-scroll screen organized into sections gro
 
 If you already know the name of the control you want, the search box at the top of `/settings` jumps to it directly -- see [find a setting](../how-to/find-a-setting.md).
 
+On a phone, tap **Sections** below the search box to choose a section. The settings appear below the list and the controls wrap to fit the screen.
+
+![Settings on a phone with the Sections button above the General controls](../assets/screenshots/settings-mobile.png)
+
 <!-- BEGIN GENERATED: settings-reference -->
 
 ## General  {#tab-general}

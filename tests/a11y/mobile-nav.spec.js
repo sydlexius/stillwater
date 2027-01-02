@@ -16,8 +16,10 @@
 //
 // Both are behavioural/cascade failures, so they need a real browser.
 
+import { mkdir } from 'node:fs/promises';
 import { test, expect } from 'playwright/test';
 
+import { apiFetch, ensureLibrary } from './helpers/api.js';
 import { disableTransitions } from './helpers/settle.js';
 import { buildAxeBuilder, formatViolations } from './helpers/axe.js';
 
@@ -78,6 +80,90 @@ test('769px hands off to the sidebar rather than leaving no nav', async ({ page 
   await page.goto('/');
   await expect(page.locator('.sw-bottom-tabs')).toBeHidden();
   await expect(page.locator('#sw-sidebar')).toBeVisible();
+});
+
+// On narrow screens the settings rail moves above the pane. Keeping the
+// desktop cross-axis alignment there made the pane as wide as its content.
+test('the settings pane fits below the mobile rail and beside the desktop rail', async ({ page }) => {
+  await page.goto('/next/settings');
+  const layout = page.locator('.sw-next-settings-layout');
+  const pane = page.locator('.sw-next-settings-pane');
+  const rail = page.locator('.sw-next-settings-rail');
+  await expect(pane).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const width of [320, 360, 390, 414, 768, 769, 1023]) {
+    await page.setViewportSize({ width, height: 844 });
+    const overflow = await page.evaluate(() =>
+      document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect.soft(overflow, `horizontal overflow at ${width}px`).toBe(0);
+    expect.soft((await pane.boundingBox()).width, `pane width at ${width}px`)
+      .toBeCloseTo((await layout.boundingBox()).width, 1);
+  }
+
+  await rail.locator('.sw-next-rail-toggle').click();
+  await expect(rail.locator('.sw-next-settings-nav')).toBeVisible();
+  await rail.locator('.sw-next-rail-toggle').click();
+  await expect(rail.locator('.sw-next-settings-nav')).toBeHidden();
+
+  await page.setViewportSize({ width: 1024, height: 844 });
+  await expect(rail.locator('.sw-next-settings-nav')).toBeVisible();
+  await expect(rail).toHaveCSS('position', 'sticky');
+  const railBox = await rail.boundingBox();
+  const paneBox = await pane.boundingBox();
+  expect(railBox.width).toBe(260);
+  expect(railBox.x + railBox.width).toBeLessThanOrEqual(paneBox.x);
+  expect(railBox.height).toBeLessThan(paneBox.height);
+});
+
+// At 360px Vacuum can fit on the first line. Use 320px so that both rows
+// need to wrap, and compare the whole label block with the channel selector.
+test('the update and maintenance controls wrap on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto('/next/settings');
+  const pane = page.locator('.sw-next-settings-pane');
+  await expect(pane).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const [first, second] of [
+    ['div:has(+ #updates-channel)', '#updates-channel'],
+    ['button[hx-post$="/maintenance/optimize"]', 'button[hx-post$="/maintenance/vacuum"]'],
+  ]) {
+    await expect(pane.locator(first)).toBeVisible();
+    await expect(pane.locator(second)).toBeVisible();
+    const above = await pane.locator(first).boundingBox();
+    const below = await pane.locator(second).boundingBox();
+    expect.soft(below.y, `${second} did not wrap`).toBeGreaterThanOrEqual(above.y + above.height);
+  }
+});
+
+test('a long library path wraps without pushing its actions out of the pane', async ({ page, request }, testInfo) => {
+  // One unbroken component, wider than the phone even if every slash wraps.
+  const dir = testInfo.outputPath('x'.repeat(96));
+  await mkdir(dir, { recursive: true });
+  const id = await ensureLibrary(request, 'Mobile path fixture', dir);
+  expect(id).toBeTruthy();
+  try {
+    await page.setViewportSize({ width: 360, height: 844 });
+    await page.goto('/next/settings');
+    const pane = page.locator('.sw-next-settings-pane');
+    const row = pane.locator(`#settings-lib-${id}`);
+    const path = row.getByText(dir, { exact: true });
+    await expect(path).toBeVisible();
+    await expect(row.locator('select').first()).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    const bounds = await pane.boundingBox();
+    const box = await row.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+    expect(await row.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+    const lines = await path.evaluate(el => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight));
+    expect(lines, 'the path should occupy multiple lines').toBeGreaterThan(1);
+  } finally {
+    const removed = await apiFetch(request, 'DELETE', `/api/v1/libraries/${id}`);
+    expect(removed.ok(), `fixture cleanup failed: ${removed.status()}`).toBe(true);
+  }
 });
 
 // The sheet's non-link actions. These are the ones a markup test cannot reach
