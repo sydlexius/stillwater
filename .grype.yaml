@@ -20,44 +20,63 @@ ignore:
     review-by: "2027-01-20"
     reason: "openpgp sub-package unused (only acme/autocert/bcrypt/pbkdf2 imported); no fixed version exists"
 
-  # BusyBox 1.38.0 (Alpine 3.25): three denial-of-service CVEs that Grype matches
-  # by version, because Alpine's security database lists no fix for them.
-  # upstream-name covers every apk built from the busybox source package (in this
-  # image: busybox, busybox-binsh, ssl_client). fix-state: unknown makes a finding
-  # come back as soon as Alpine lists a fix.
-  #   CVE-2026-38753  awk_sub() use-after-free, unfixed. Needs a crafted awk
-  #                   script; entrypoint.sh runs one fixed awk program with no
-  #                   sub/gsub.
-  #   CVE-2026-38754  ash ifsbreakup() out-of-bounds read. Already patched in the
-  #                   installed apk (aports patch 0040-ash-fix-out-of-bounds-read-
-  #                   in-ifsbreakup.patch) but not recorded in secfixes, so this is
-  #                   a false positive.
-  #   CVE-2026-38755  ash crash on unbounded shell function recursion, unfixed
-  #                   (https://lists.busybox.net/pipermail/busybox/2026-June/092354.html).
-  #                   The image's scripts define no function.
-  # The stillwater binary never starts another process, so no request reaches them.
-  # Checked 2026-12-14 against 1.38.0-r9. Alpine tracks all three in
-  # https://gitlab.alpinelinux.org/alpine/aports/-/work_items/18557
-  # Re-check (prints BusyBox's recorded fixes; look for the three IDs):
-  #   curl -fsS https://secdb.alpinelinux.org/v3.25/main.json | jq '.packages[].pkg | select(.name=="busybox") | .secfixes'
-  - vulnerability: CVE-2026-38753
+  # BusyBox 1.38.0 (Alpine 3.25): the 2026-12 batch (CVE-2026-38753/54/55) is
+  # fixed in the installed 1.38.0-r13 -- Alpine secdb lists the fixes (r2, r10,
+  # r13) -- so those entries are dropped, as in canticle#1809. Both runtime
+  # Dockerfiles floor busybox at 1.38.0-r13 so a cached apk layer cannot keep
+  # an unfixed version now that the ignores are gone.
+  #
+  # 2027-01 batch: three CVEs in the 2027-01-01 grype DB that Alpine's secdb
+  # does not track yet -- no secfixes entry in v3.25, v3.26 or edge as of
+  # 2027-01-02, so no fixed apk exists to upgrade to. Two are ignored below;
+  # CVE-2026-157325 is deliberately left visible (see its comment). upstream-name
+  # covers every apk built from the busybox source package (busybox,
+  # busybox-binsh, ssl_client); the OpenSSL entries name libcrypto3/libssl3 as
+  # grype reports them. fix-state: unknown makes a finding come back as soon as
+  # Alpine lists a fix; review-by fails CI after that date.
+  #   CVE-2026-157324  busybox httpd environment injection: a Proxy request
+  #                   header sets HTTP_PROXY for CGI scripts, redirecting their
+  #                   outbound requests and credentials. The image never runs
+  #                   httpd -- the Go binary serves HTTP and no script invokes
+  #                   httpd; there are no CGI scripts.
+  #   CVE-2026-157325  busybox wget leaks URL-embedded credentials when a
+  #                   server answers with a cross-origin redirect. Deliberately
+  #                   NOT ignored (Copilot review, PR #3750): the only wget in
+  #                   the image is the healthcheck probe -- default localhost
+  #                   with no URL credentials, but an operator-set SW_HEALTH_URL
+  #                   overrides the probe URL without restriction and may carry
+  #                   credentials, so the finding stays visible in scan output
+  #                   (Medium, below the --fail-on high gate) as an accepted,
+  #                   operator-opt-in risk.
+  #   CVE-2026-120664  OpenSSL X.509 path validation DoS via a leaf with an
+  #                   invalid RFC 3779 IPAddrBlocks extension. libssl3/
+  #                   libcrypto3 ship for apk-tools (build time) and busybox
+  #                   ssl_client; the sole runtime TLS consumer is the
+  #                   healthcheck wget, which always passes
+  #                   --no-check-certificate whatever the probe URL (default
+  #                   localhost, or an operator-set SW_HEALTH_URL), so path
+  #                   validation never runs. The Go binary uses Go's crypto/tls
+  #                   (CGO_ENABLED=0, no cgo imports), not OpenSSL.
+  # Re-check (prints the recorded fixes; look for the IDs):
+  #   curl -fsS https://secdb.alpinelinux.org/v3.25/main.json | jq '.packages[].pkg | select(.name=="busybox" or .name=="openssl") | .secfixes'
+  - vulnerability: CVE-2026-157324
     fix-state: unknown
     package:
       upstream-name: busybox
       type: apk
-    review-by: "2027-01-14"
-    reason: "BusyBox awk_sub() DoS needs a crafted awk script; the image runs one fixed awk program without sub/gsub; unfixed in Alpine"
-  - vulnerability: CVE-2026-38754
+    review-by: "2027-02-02"
+    reason: "busybox httpd env injection needs the httpd applet and CGI scripts; the image runs neither (Go binary serves HTTP, no script invokes httpd); no fixed apk in v3.25/v3.26/edge as of 2027-01-02"
+  - vulnerability: CVE-2026-120664
     fix-state: unknown
     package:
-      upstream-name: busybox
+      name: libcrypto3
       type: apk
-    review-by: "2027-01-14"
-    reason: "False positive: the installed apk already carries the ifsbreakup() patch, but Alpine does not list it in secfixes"
-  - vulnerability: CVE-2026-38755
+    review-by: "2027-02-02"
+    reason: "OpenSSL X.509 path validation DoS unreachable: libssl3/libcrypto3 serve apk-tools (build time) and busybox ssl_client; the only runtime TLS consumer is the healthcheck wget, which always passes --no-check-certificate whatever the probe URL (default localhost or an operator-set SW_HEALTH_URL), so path validation never runs; the Go binary uses crypto/tls (CGO_ENABLED=0); no fixed apk in v3.25/v3.26/edge as of 2027-01-02"
+  - vulnerability: CVE-2026-120664
     fix-state: unknown
     package:
-      upstream-name: busybox
+      name: libssl3
       type: apk
-    review-by: "2027-01-14"
-    reason: "BusyBox ash DoS needs unbounded shell function recursion; image scripts define no functions; unfixed in Alpine"
+    review-by: "2027-02-02"
+    reason: "OpenSSL X.509 path validation DoS unreachable: libssl3/libcrypto3 serve apk-tools (build time) and busybox ssl_client; the only runtime TLS consumer is the healthcheck wget, which always passes --no-check-certificate whatever the probe URL (default localhost or an operator-set SW_HEALTH_URL), so path validation never runs; the Go binary uses crypto/tls (CGO_ENABLED=0); no fixed apk in v3.25/v3.26/edge as of 2027-01-02"

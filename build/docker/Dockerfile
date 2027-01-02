@@ -70,7 +70,10 @@ LABEL org.opencontainers.image.source="https://github.com/sydlexius/stillwater" 
       org.opencontainers.image.description="Artist metadata and image manager for Emby, Jellyfin, and Kodi" \
       org.opencontainers.image.licenses="GPL-3.0"
 
-RUN apk add --no-cache ca-certificates tzdata su-exec bash && \
+# busybox floor: the 2026-12 CVE batch (CVE-2026-38753/54/55) is fixed in
+# 1.38.0-r13 and its grype ignores are dropped, so a cached apk layer must not
+# keep an older busybox. Raise or drop when the base index moves past it.
+RUN apk add --no-cache ca-certificates tzdata su-exec bash "busybox>=1.38.0-r13" && \
     apk upgrade --no-cache
 
 # Create app user (guarded: GID/UID may already be claimed after apk upgrade)
